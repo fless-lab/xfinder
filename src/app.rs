@@ -520,8 +520,8 @@ impl XFinderApp {
                         println!("✅ Found {} files in {}", files.len(), path_str);
                         
                         for file_entry in files {
-                            // Lire le contenu du fichier
-                            match std::fs::read_to_string(&file_entry.path) {
+                            // Lire le contenu du fichier (avec support PDF/DOCX)
+                            match crate::extractors::extract_text_from_file(&file_entry.path) {
                                 Ok(content) => {
                                     // Générer file_id unique
                                     let file_id = blake3::hash(file_entry.path.as_bytes()).to_hex();

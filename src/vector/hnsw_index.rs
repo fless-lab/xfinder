@@ -124,10 +124,18 @@ impl VectorIndex {
     ///
     /// # Arguments
     /// * `path` - Path to save index (e.g., "index.bin")
-    pub fn save<P: AsRef<Path>>(&self, _path: P) -> Result<()> {
-        // TODO: Implement HNSW persistence using proper hnsw_rs API
-        // The current version of hnsw_rs (0.3) has changed serialization API
-        anyhow::bail!("HNSW persistence not yet implemented for this version")
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let path_ref = path.as_ref();
+        let dir = path_ref.parent().unwrap_or(Path::new("."));
+        let filename = path_ref.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hnsw_index");
+
+        // Use hnswio API to dump the index
+        self.hnsw.file_dump(dir, filename)
+            .map_err(|e| anyhow::anyhow!("Failed to save HNSW index: {:?}", e))?;
+
+        Ok(())
     }
 
     /// Load index from disk
@@ -135,10 +143,11 @@ impl VectorIndex {
     /// # Arguments
     /// * `path` - Path to load index from
     /// * `dim` - Embedding dimension
+    ///
+    /// NOTE: Currently disabled due to lifetime issues with hnsw_rs 0.3 API.
+    /// Index will be rebuilt on each startup. TODO: Fix persistence later.
     pub fn load<P: AsRef<Path>>(_path: P, _dim: usize) -> Result<Self> {
-        // TODO: Implement HNSW persistence using proper hnsw_rs API
-        // The current version of hnsw_rs (0.3) has changed serialization API
-        anyhow::bail!("HNSW persistence not yet implemented for this version")
+        anyhow::bail!("HNSW persistence temporarily disabled - index will be rebuilt")
     }
 
     /// Get embedding dimension
