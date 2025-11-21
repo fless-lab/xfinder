@@ -49,3 +49,6 @@ nul
 
 # Windows helper scripts
 run.bat
+
+python-embed/
+python-embed.zip
