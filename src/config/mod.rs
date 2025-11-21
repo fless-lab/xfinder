@@ -1,5 +1,7 @@
 // Module de configuration persistante
 
+pub mod models;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -99,9 +101,13 @@ pub struct AssistMeConfig {
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
 
-    /// Chemin du modèle d'embeddings
-    #[serde(default = "default_model_path")]
-    pub model_path: String,
+    /// Nom du modèle d'embeddings (ex: "all-MiniLM-L6-v2")
+    #[serde(default = "default_model_name")]
+    pub model_name: String,
+
+    /// Dossier contenant les modèles
+    #[serde(default = "default_models_dir")]
+    pub models_dir: String,
 
     /// Index LEANN path
     #[serde(default = "default_leann_index_path")]
@@ -170,8 +176,12 @@ fn default_batch_size() -> usize {
     10  // 10 fichiers par batch
 }
 
-fn default_model_path() -> String {
-    "models/all-MiniLM-L6-v2".to_string()
+fn default_model_name() -> String {
+    "all-MiniLM-L6-v2".to_string()
+}
+
+fn default_models_dir() -> String {
+    "models".to_string()
 }
 
 fn default_leann_index_path() -> String {
@@ -233,7 +243,8 @@ impl Default for AssistMeConfig {
             enabled: false,  // Désactivé par défaut
             auto_index_new_files: true,
             batch_size: default_batch_size(),
-            model_path: default_model_path(),
+            model_name: default_model_name(),
+            models_dir: default_models_dir(),
             leann_index_path: default_leann_index_path(),
         }
     }

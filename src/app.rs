@@ -399,16 +399,52 @@ impl XFinderApp {
             self.config.assist_me.enabled = true;
         }
 
-        // Chemins du modèle ONNX et de l'index HNSW depuis la config
-        let model_dir = PathBuf::from(&self.config.assist_me.model_path);
-        let model_path = model_dir.join("model.onnx");
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        // Charger la configuration des modèles (models/models_config.toml)
+        let models_dir = PathBuf::from(&self.config.assist_me.models_dir);
+        let models_config_path = models_dir.join("models_config.toml");
+        
+        println!("📂 Loading models config from: {}", models_config_path.display());
+        
+        let (model_path, tokenizer_path, model_name, dimension) = match crate::config::models::ModelsConfig::load(&models_config_path) {
+            Ok(models_config) => {
+                if let Some(model_def) = models_config.get_active_model() {
+                    println!("🎯 Active model found: {} (dim={})", model_def.name, model_def.dimension);
+                    let model_dir = models_dir.join(&model_def.path.replace("models/", "")); // Handle potential prefix
+                    
+                    (
+                        model_dir.join(&model_def.model_file),
+                        model_dir.join(&model_def.tokenizer_file),
+                        model_def.name.clone(),
+                        model_def.dimension
+                    )
+                } else {
+                    let err = format!("❌ Active model '{}' not found in definitions", models_config.active.model);
+                    eprintln!("{}", err);
+                    self.assist_me_error = Some(err);
+                    return;
+                }
+            },
+            Err(e) => {
+                // Fallback si le fichier n'existe pas (pour compatibilité ou premier lancement)
+                println!("⚠️  Could not load models_config.toml: {}", e);
+                println!("   Falling back to default config settings...");
+                
+                let model_name = &self.config.assist_me.model_name;
+                let model_dir = models_dir.join(model_name);
+                (
+                    model_dir.join("model.onnx"),
+                    model_dir.join("tokenizer.json"),
+                    model_name.clone(),
+                    384 // Default assumption
+                )
+            }
+        };
+
         let index_path = dirs::home_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
             .join(".xfinder_index")
             .join("hnsw_index.bin");
 
-        println!("📍 Model directory: {}", model_dir.display());
         println!("📍 ONNX model: {}", model_path.display());
         println!("📍 Tokenizer: {}", tokenizer_path.display());
         println!("📍 HNSW index: {}", index_path.display());
@@ -416,27 +452,28 @@ impl XFinderApp {
         // Vérifier que le modèle ONNX existe
         if !model_path.exists() || !tokenizer_path.exists() {
             self.assist_me_error = Some(
-                "❌ Modèle ONNX introuvable. Lancez: python scripts/export_onnx.py".to_string()
+                "❌ Modèle ONNX introuvable. Lancez: python scripts/download_model.py".to_string()
             );
             eprintln!("❌ ONNX model not found at: {}", model_path.display());
-            eprintln!("💡 Run: python scripts/export_onnx.py");
             return;
         }
 
         // Créer le VectorSearchEngine
-        println!("� Creating VectorSearchEngine...");
+        println!("🔄 Creating VectorSearchEngine...");
         match self.database.as_ref() {
             Some(db) => {
                 match VectorSearchEngine::new(
                     model_path,
                     tokenizer_path,
+                    &model_name,
+                    dimension, // Pass explicit dimension
                     index_path,
                     Arc::clone(db),
                 ) {
                     Ok(engine) => {
                         println!("✅ VectorSearchEngine created successfully!");
                         self.vector_engine = Some(Arc::new(Mutex::new(engine)));
-                        self.assist_me_error = Some("✅ Assist Me initialisé (prêt à indexer)".to_string());
+                        self.assist_me_error = Some(format!("✅ Prêt (Modèle: {})", model_name));
                         println!("✅ ✅ ✅ Vector search system initialized!");
                     }
                     Err(e) => {

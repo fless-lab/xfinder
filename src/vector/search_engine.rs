@@ -59,6 +59,8 @@ impl VectorSearchEngine {
     pub fn new<P: AsRef<Path>>(
         model_path: P,
         tokenizer_path: P,
+        model_name: &str,
+        dimension: usize,
         index_path: P,
         database: Arc<Database>,
     ) -> Result<Self> {
@@ -67,12 +69,17 @@ impl VectorSearchEngine {
             EmbeddingGenerator::new(
                 model_path,
                 tokenizer_path,
-                "all-MiniLM-L6-v2",
+                model_name,
             )
             .context("Failed to load embedding model")?
         ));
 
-        let dim = embeddings.lock().unwrap().dimension();
+        // Verify dimension matches model
+        let model_dim = embeddings.lock().unwrap().dimension();
+        if model_dim != dimension {
+            println!("⚠️  Warning: Configured dimension ({}) differs from model dimension ({}). Using model dimension.", dimension, model_dim);
+        }
+        let dim = model_dim;
 
         // Create HNSW index (persistence temporarily disabled, always create new)
         // TODO: Fix persistence to reload saved index

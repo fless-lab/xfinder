@@ -85,8 +85,8 @@ def download_and_convert_model(model_name: str, output_dir: Path, quantize: bool
             quantizer.quantize(save_dir=output_dir, quantization_config=qconfig)
             print("   ✅ Modèle quantifié")
 
-        # Créer le fichier info.toml
-        create_model_info(model_name, output_dir, model)
+        # Mettre à jour la config globale
+        update_models_config(model_name, output_dir, model)
 
         print(f"\n{'='*60}")
         print(f"✅ Modèle prêt dans: {output_dir}")
@@ -98,33 +98,73 @@ def download_and_convert_model(model_name: str, output_dir: Path, quantize: bool
         print(f"\n❌ Erreur lors du téléchargement: {e}")
         return False
 
-def create_model_info(model_name: str, output_dir: Path, model):
-    """Crée un fichier info.toml avec les métadonnées du modèle"""
-
-    # Déterminer la dimension des embeddings
+def update_models_config(model_name: str, output_dir: Path, model):
+    """Met à jour le fichier models/models_config.toml"""
+    
+    config_path = output_dir.parent / "models_config.toml"
+    
+    # Déterminer la dimension
     try:
         config = model.config
         dim = config.hidden_size
     except:
-        dim = 384  # valeur par défaut
+        dim = 384
+        
+    model_key = output_dir.name
+    
+    # Structure de base si le fichier n'existe pas
+    base_config = """# Configuration des modèles d'embeddings pour Assist Me
+# Models configuration for Assist Me semantic search
 
-    info_content = f"""# Informations sur le modèle
-[model]
-name = "{model_name}"
-source = "Hugging Face"
-dimension = {dim}
-created_by = "download_model.py"
+[active]
+# Modèle actuellement utilisé / Currently active model
+model = "all-MiniLM-L6-v2"
 
-[usage]
-# Pour utiliser ce modèle, modifiez models/models_config.toml :
-# active.model = "{model_name.split('/')[-1]}"
+[models.all-MiniLM-L6-v2]
+name = "all-MiniLM-L6-v2"
+display_name = "MiniLM v2 (Rapide, Anglais)"
+path = "models/all-MiniLM-L6-v2"
+model_file = "model.onnx"
+tokenizer_file = "tokenizer.json"
+dimension = 384
+languages = ["en"]
+description = "Modèle léger et rapide, optimisé pour l'anglais"
 """
 
-    info_path = output_dir / "info.toml"
-    with open(info_path, "w", encoding="utf-8") as f:
-        f.write(info_content)
+    if not config_path.exists():
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write(base_config)
+            
+    # Lire le contenu existant
+    with open(config_path, "r", encoding="utf-8") as f:
+        content = f.read()
+        
+    # Vérifier si le modèle existe déjà
+    if f"[models.{model_key}]" in content:
+        print(f"   ℹ️  Le modèle {model_key} est déjà dans la config")
+        return
 
-    print(f"   ℹ️  Fichier info.toml créé")
+    # Ajouter le nouveau modèle
+    new_entry = f"""
+[models.{model_key}]
+name = "{model_key}"
+display_name = "{model_name.split('/')[-1]}"
+path = "models/{model_key}"
+model_file = "model.onnx"
+tokenizer_file = "tokenizer.json"
+dimension = {dim}
+languages = ["en", "fr", "multi"] # Supposé multilingue par défaut
+description = "Modèle téléchargé depuis {model_name}"
+"""
+
+    with open(config_path, "a", encoding="utf-8") as f:
+        f.write(new_entry)
+        
+    print(f"   ✅ Ajouté à models_config.toml")
+    
+    # Proposer d'activer
+    print(f"\n   💡 Pour activer ce modèle, modifiez {config_path} :")
+    print(f"      [active]\n      model = \"{model_key}\"")
 
 def main():
     parser = argparse.ArgumentParser(
@@ -154,6 +194,7 @@ def main():
     if args.output_dir:
         output_dir = args.output_dir
     else:
+        # Utiliser le nom court du modèle comme nom de dossier
         model_short_name = args.model.split("/")[-1]
         output_dir = Path("models") / model_short_name
 
@@ -175,16 +216,16 @@ def main():
     )
 
     if success:
-        print("""
+        config_path = output_dir.parent / "models_config.toml"
+        print(f"""
 ╔══════════════════════════════════════════════════════════╗
-║  ✅ Succès ! Le modèle est prêt à être utilisé           ║
+║  ✅ Succès ! Le modèle est installé et configuré         ║
 ╚══════════════════════════════════════════════════════════╝
 
-📝 Prochaines étapes :
-   1. Ouvrez xfinder
-   2. Allez dans Paramètres > Assist Me
-   3. Sélectionnez le nouveau modèle
-   4. Réindexez vos fichiers
+📝 Pour l'utiliser :
+   1. Ouvrez {config_path}
+   2. Changez la ligne : model = "{output_dir.name}"
+   3. Redémarrez XFinder
 """)
         return 0
     else:
