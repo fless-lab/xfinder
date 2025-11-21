@@ -1,0 +1,6 @@
+# Dépendances Python pour télécharger et convertir les modèles
+transformers>=4.35.0
+optimum[onnxruntime]>=1.15.0
+onnx>=1.15.0
+onnxruntime>=1.16.0
+torch>=2.0.0

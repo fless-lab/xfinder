@@ -399,16 +399,18 @@ impl XFinderApp {
             self.config.assist_me.enabled = true;
         }
 
-        // Chemins du modèle ONNX et de l'index HNSW
-        let model_path = PathBuf::from("models/model.onnx");
-        let tokenizer_path = PathBuf::from("models/tokenizer.json");
+        // Chemins du modèle ONNX et de l'index HNSW depuis la config
+        let model_dir = PathBuf::from(&self.config.assist_me.model_path);
+        let model_path = model_dir.join("model.onnx");
+        let tokenizer_path = model_dir.join("tokenizer.json");
         let index_path = dirs::home_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
             .join(".xfinder_index")
             .join("hnsw_index.bin");
 
+        println!("📍 Model directory: {}", model_dir.display());
         println!("📍 ONNX model: {}", model_path.display());
-        println!("� Token izer: {}", tokenizer_path.display());
+        println!("📍 Tokenizer: {}", tokenizer_path.display());
         println!("📍 HNSW index: {}", index_path.display());
 
         // Vérifier que le modèle ONNX existe
