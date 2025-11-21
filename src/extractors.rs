@@ -33,17 +33,48 @@ pub fn extract_text_from_file<P: AsRef<Path>>(path: P) -> Result<String> {
 
 /// Extract text from PDF file
 fn extract_from_pdf<P: AsRef<Path>>(path: P) -> Result<String> {
-    let bytes = std::fs::read(path.as_ref())?;
-
-    match pdf_extract::extract_text_from_mem(&bytes) {
-        Ok(text) => {
-            if text.trim().is_empty() {
-                anyhow::bail!("PDF contains no extractable text (might be image-based)");
+    let path_buf = path.as_ref().to_path_buf();
+    
+    // Run in a separate thread with timeout to prevent hanging on malformed PDFs
+    let (tx, rx) = std::sync::mpsc::channel();
+    
+    std::thread::spawn(move || {
+        // Catch panic to prevent thread death from looking like a crash
+        // The panic message will still print to stderr, but we can handle the flow gracefully
+        let result = std::panic::catch_unwind(|| -> Result<String> {
+            let bytes = std::fs::read(&path_buf)?;
+            match pdf_extract::extract_text_from_mem(&bytes) {
+                Ok(text) => Ok(text),
+                Err(e) => Err(anyhow::anyhow!("{}", e)),
             }
-            Ok(text)
-        }
-        Err(e) => {
-            anyhow::bail!("Failed to extract PDF text: {}", e)
+        });
+
+        let send_res = match result {
+            Ok(inner_res) => inner_res,
+            Err(_) => Err(anyhow::anyhow!("PDF parser panicked (index out of bounds)")),
+        };
+        
+        let _ = tx.send(send_res);
+    });
+
+    // Wait for result with timeout (e.g., 10 seconds)
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(result) => {
+            match result {
+                Ok(text) => {
+                    if text.trim().is_empty() {
+                        anyhow::bail!("PDF contains no extractable text (might be image-based)");
+                    }
+                    Ok(text)
+                },
+                Err(e) => Err(e),
+            }
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!("PDF extraction timed out (possible malformed file or infinite loop)")
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("PDF extraction thread disconnected (panic occurred)")
         }
     }
 }
