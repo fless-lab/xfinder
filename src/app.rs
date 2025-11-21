@@ -1139,17 +1139,22 @@ impl XFinderApp {
 
     /// Effectue une recherche vectorielle (Assist Me)
     pub fn perform_vector_search(&mut self) {
+        println!("🔎 perform_vector_search() called with query: '{}'", self.assist_me_query);
+
         // Vérifier qu'il y a une query
         if self.assist_me_query.trim().is_empty() {
+            println!("   ⚠️ Query is empty, aborting");
             return;
         }
 
         // Vérifier que le système vectoriel est initialisé
         if self.vector_engine.is_none() {
+            println!("   ❌ Vector engine not initialized");
             self.assist_me_error = Some("❌ Système vectoriel non initialisé. Cliquez sur 'Démarrer l'indexation'.".to_string());
             return;
         }
 
+        println!("   ✅ Starting vector search...");
         self.assist_me_loading = true;
         self.assist_me_results.clear();
 
@@ -1195,10 +1200,10 @@ impl XFinderApp {
                             db.with_conn(|conn| crate::database::queries::get_chunk_by_id(conn, result.chunk_id)).ok().flatten()
                         }) {
                             Some(chunk) => {
-                                // Limiter la longueur de l'excerpt à 200 caractères
+                                // Limiter la longueur de l'excerpt à 200 caractères (UTF-8 safe)
                                 let text = &chunk.text;
-                                if text.len() > 200 {
-                                    format!("{}...", &text[..200])
+                                if text.chars().count() > 200 {
+                                    format!("{}...", text.chars().take(200).collect::<String>())
                                 } else {
                                     text.clone()
                                 }

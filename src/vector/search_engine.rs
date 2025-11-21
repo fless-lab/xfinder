@@ -74,11 +74,13 @@ impl VectorSearchEngine {
 
         let dim = embeddings.lock().unwrap().dimension();
 
-        // Create or load HNSW index
+        // Create HNSW index (persistence temporarily disabled, always create new)
+        // TODO: Fix persistence to reload saved index
         let mut index = if index_path.as_ref().exists() {
-            println!("📂 Loading existing HNSW index from: {}", index_path.as_ref().display());
-            VectorIndex::load(&index_path, dim)
-                .context("Failed to load HNSW index")?
+            println!("⚠️  HNSW index file exists but loading disabled, creating new index");
+            println!("   This means index will be rebuilt from scratch (takes time)");
+            VectorIndex::new(dim, 16, 200)
+                .context("Failed to create HNSW index")?
         } else {
             println!("🆕 Creating new HNSW index");
             VectorIndex::new(dim, 16, 200)
@@ -125,6 +127,7 @@ impl VectorSearchEngine {
             .context("Failed to generate embeddings")?;
 
         // Insert chunks into database and HNSW index
+        println!("   Inserting {} chunks into HNSW index and database...", chunks.len());
         for (chunk, embedding) in chunks.iter().zip(embeddings.iter()) {
             // Generate unique chunk_id: file_id * 1_000_000 + chunk_index
             let chunk_id = file_id * 1_000_000 + chunk.index as i64;
@@ -143,6 +146,7 @@ impl VectorSearchEngine {
             self.index.add_embedding(chunk_id, embedding)
                 .with_context(|| format!("Failed to add embedding for chunk {}", chunk_id))?;
         }
+        println!("   ✅ Successfully inserted {} chunks. Index now has {} vectors total.", chunks.len(), self.index.len());
 
         Ok(chunks.len())
     }
@@ -156,13 +160,18 @@ impl VectorSearchEngine {
     /// # Returns
     /// Vec of search results sorted by relevance
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResult>> {
+        println!("🔍 VectorSearchEngine::search() called with query: '{}'", query);
+        println!("   Index contains {} vectors", self.index.len());
+
         // Generate query embedding
         let query_embedding = self.embeddings.lock().unwrap().encode(query)
             .context("Failed to generate query embedding")?;
+        println!("   Query embedding generated: {} dims", query_embedding.len());
 
         // Search HNSW index
         let raw_results = self.index.search(&query_embedding, top_k, 200)
             .context("HNSW search failed")?;
+        println!("   HNSW returned {} raw results", raw_results.len());
 
         // Fetch metadata from database
         let mut results = Vec::new();
