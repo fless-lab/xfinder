@@ -311,19 +311,22 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
     ));
 
     if app.is_vector_initialized() {
-        ui.label(format!("Fichiers indexés: {}", app.vector_indexed_count));
-        ui.label(format!("Chunks créés: {}", app.vector_total_chunks));
+        let count = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+        let chunks = app.vector_total_chunks.load(std::sync::atomic::Ordering::Relaxed);
+        ui.label(format!("Fichiers indexés: {}", count));
+        ui.label(format!("Chunks créés: {}", chunks));
 
 
 
         // Progress bar si indexation en cours
-        if app.vector_indexing_in_progress {
+        if app.vector_indexing_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
             ui.add_space(5.0);
             ui.label("Indexation en cours...");
 
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("{} fichiers", app.vector_indexed_count));
+                let count = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!("{} fichiers", count));
             });
         }
     }
@@ -346,7 +349,7 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
                 app.start_vector_indexing();
             }
 
-            if app.vector_indexing_in_progress {
+            if app.vector_indexing_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
                 ui.label("En cours...");
             }
         });

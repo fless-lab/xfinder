@@ -41,9 +41,10 @@ pub fn render_top_panel(ctx: &egui::Context, app: &mut XFinderApp) {
                     ui.label("Indexation classique...");
                 }
 
-                if app.vector_indexing_in_progress {
+                if app.vector_indexing_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
                     ui.spinner();
-                    ui.label(format!("Indexation IA ({} fichiers)...", app.vector_indexed_count));
+                    let count = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+                    ui.label(format!("Indexation IA ({} fichiers)...", count));
                 }
             });
         });

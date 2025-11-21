@@ -208,9 +208,9 @@ pub struct XFinderApp {
     search_results_rx: Option<Receiver<Vec<AssistMeSource>>>,  // Channel pour résultats
     // Vector search engine (Assist Me backend)
     vector_engine: Option<Arc<Mutex<VectorSearchEngine>>>,
-    pub vector_indexing_in_progress: bool,
-    pub vector_indexed_count: usize,
-    pub vector_total_chunks: usize,
+    pub vector_indexing_in_progress: Arc<AtomicBool>,
+    pub vector_indexed_count: Arc<std::sync::atomic::AtomicUsize>,
+    pub vector_total_chunks: Arc<std::sync::atomic::AtomicUsize>,
     // System integration
     pub system_tray: Option<SystemTray>,
     pub scheduler: Option<Scheduler>,
@@ -315,9 +315,9 @@ impl Default for XFinderApp {
             search_results_rx: None,
             // Vector search (lazy loaded si Assist Me activé)
             vector_engine: None,
-            vector_indexing_in_progress: false,
-            vector_indexed_count: 0,
-            vector_total_chunks: 0,
+            vector_indexing_in_progress: Arc::new(AtomicBool::new(false)),
+            vector_indexed_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            vector_total_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             // System integration
             system_tray: None,  // ⚡ Lazy loaded
             scheduler: None,  // Sera initialisé après si activé dans la config
@@ -470,13 +470,14 @@ impl XFinderApp {
         }
 
         // Éviter de lancer plusieurs indexations simultanées
-        if self.vector_indexing_in_progress {
+        if self.vector_indexing_in_progress.load(Ordering::Relaxed) {
             println!("⚠️  Indexation already in progress, skipping");
             return;
         }
 
-        self.vector_indexing_in_progress = true;
-        self.vector_indexed_count = 0;
+        self.vector_indexing_in_progress.store(true, Ordering::Relaxed);
+        self.vector_indexed_count.store(0, Ordering::Relaxed);
+        self.vector_total_chunks.store(0, Ordering::Relaxed);
         self.assist_me_error = Some("🚀 Indexation vectorielle démarrée...".to_string());
         println!("✅ Starting vector indexing...");
 
@@ -492,6 +493,11 @@ impl XFinderApp {
         // Cloner le vector_engine pour le thread
         let vector_engine = self.vector_engine.as_ref().unwrap().clone();
         let database = self.database.clone();
+
+        // Cloner les Arc pour communiquer avec l'UI
+        let indexing_flag = self.vector_indexing_in_progress.clone();
+        let indexed_count = self.vector_indexed_count.clone();
+        let total_chunks_arc = self.vector_total_chunks.clone();
 
         // Lancer dans un thread séparé pour ne pas bloquer l'UI
         std::thread::spawn(move || {
@@ -538,6 +544,11 @@ impl XFinderApp {
                                         Ok(chunk_count) => {
                                             total_chunks += chunk_count;
                                             total_files += 1;
+
+                                            // Mettre à jour l'UI en temps réel
+                                            indexed_count.store(total_files, Ordering::Relaxed);
+                                            total_chunks_arc.store(total_chunks, Ordering::Relaxed);
+
                                             if total_files % 10 == 0 {
                                                 println!("📊 Indexed {} files ({} chunks)...", total_files, total_chunks);
                                             }
@@ -561,13 +572,17 @@ impl XFinderApp {
             }
 
             println!("✅ Indexation terminée: {} fichiers, {} chunks", total_files, total_chunks);
-            
+
             // Sauvegarder l'index HNSW
             if let Err(e) = vector_engine.lock().unwrap().save() {
                 eprintln!("❌ Failed to save HNSW index: {}", e);
             } else {
                 println!("💾 HNSW index saved successfully");
             }
+
+            // Marquer l'indexation comme terminée pour l'UI
+            indexing_flag.store(false, Ordering::Relaxed);
+            println!("✅ Indexation flag set to false - UI should update");
         });
     }
 
@@ -1297,7 +1312,7 @@ impl eframe::App for XFinderApp {
         render_statistics_modal(ctx, self);
 
         // Redemander un repaint pour traiter les événements en continu
-        if self.watchdog_enabled || self.indexing_in_progress || self.vector_indexing_in_progress {
+        if self.watchdog_enabled || self.indexing_in_progress || self.vector_indexing_in_progress.load(Ordering::Relaxed) {
             ctx.request_repaint();
         } else if self.system_tray.is_some() || self.hotkey_manager.is_some() {
             // Pour le tray et hotkey, utiliser un délai de 200ms pour économiser les ressources

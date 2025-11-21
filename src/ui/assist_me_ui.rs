@@ -117,9 +117,11 @@ fn render_suggestions(ui: &mut egui::Ui, app: &mut XFinderApp) {
                 app.start_vector_indexing();
             }
 
-            if app.vector_indexing_in_progress {
+            if app.vector_indexing_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
                 ui.spinner();
-                ui.label(format!("📊 {} fichiers indexés", app.vector_indexed_count));
+                let count = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+                let chunks = app.vector_total_chunks.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!("📊 {} fichiers ({} chunks)", count, chunks));
             }
         });
 

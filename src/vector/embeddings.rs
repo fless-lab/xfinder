@@ -45,8 +45,15 @@ impl EmbeddingGenerator {
             .map_err(|e| anyhow::anyhow!("Failed to load ONNX model: {}", e))?;
 
         // Load tokenizer
-        let tokenizer = Tokenizer::from_file(tokenizer_path.as_ref())
+        let mut tokenizer = Tokenizer::from_file(tokenizer_path.as_ref())
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e))?;
+
+        // Enable truncation to 512 tokens (BERT model limit)
+        tokenizer.with_truncation(Some(tokenizers::TruncationParams {
+            max_length: 512,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow::anyhow!("Failed to set truncation: {}", e))?;
 
         // Determine dimension based on model
         let dim = match model_name {
@@ -94,7 +101,17 @@ impl EmbeddingGenerator {
         let encodings = self
             .tokenizer
             .encode_batch(texts.to_vec(), true)
-            .map_err(|e| anyhow::anyhow!("Tokenization failed: {}", e))?;
+            .map_err(|e| {
+                eprintln!("❌ Tokenization error: {}", e);
+                eprintln!("   Number of texts: {}", texts.len());
+                for (i, text) in texts.iter().enumerate() {
+                    eprintln!("   Text {}: {} chars", i, text.len());
+                    if text.len() > 200 {
+                        eprintln!("      Preview: {}...", &text[..200]);
+                    }
+                }
+                anyhow::anyhow!("Tokenization failed: {}", e)
+            })?;
 
         let batch_size = encodings.len();
         if batch_size == 0 {
@@ -107,6 +124,14 @@ impl EmbeddingGenerator {
             .map(|e| e.get_ids().len())
             .max()
             .unwrap_or(0);
+
+        // Log token statistics (only if max_len is large or there are many texts)
+        if max_len > 400 || batch_size > 10 {
+            eprintln!("📊 Tokenization stats: batch_size={}, max_len={}", batch_size, max_len);
+            if max_len > 512 {
+                eprintln!("⚠️  WARNING: max_len > 512, this should not happen with truncation enabled!");
+            }
+        }
 
         // Prepare input tensors
         let mut input_ids = Vec::with_capacity(batch_size * max_len);
@@ -153,6 +178,10 @@ impl EmbeddingGenerator {
         let attention_mask_vec = attention_mask_array.into_raw_vec();
         let token_type_ids_vec = token_type_ids_array.into_raw_vec();
 
+        eprintln!("🔍 Creating tensors with shape: [{}, {}]", batch_size, max_len);
+        eprintln!("   input_ids vec length: {}", input_ids_vec.len());
+        eprintln!("   Expected length: {}", batch_size * max_len);
+
         let input_ids_value = Value::from_array(([batch_size, max_len], input_ids_vec))
             .map_err(|e| anyhow::anyhow!("Failed to create input_ids tensor: {}", e))?;
         let attention_mask_value = Value::from_array(([batch_size, max_len], attention_mask_vec))
@@ -160,45 +189,100 @@ impl EmbeddingGenerator {
         let token_type_ids_value = Value::from_array(([batch_size, max_len], token_type_ids_vec))
             .map_err(|e| anyhow::anyhow!("Failed to create token_type_ids tensor: {}", e))?;
 
-        let outputs = self
+        eprintln!("✅ Tensors created, running ONNX inference...");
+
+        let outputs = match self
             .session
             .run(ort::inputs![
                 "input_ids" => input_ids_value,
                 "attention_mask" => attention_mask_value,
                 "token_type_ids" => token_type_ids_value,
-            ])
-            .map_err(|e| anyhow::anyhow!("ONNX inference failed: {}", e))?;
+            ]) {
+            Ok(outputs) => {
+                eprintln!("✅ ONNX inference succeeded!");
+                outputs
+            }
+            Err(e) => {
+                eprintln!("❌ ONNX inference failed!");
+                eprintln!("   Error: {}", e);
+                eprintln!("   Batch size: {}, Max length: {}", batch_size, max_len);
+                return Err(anyhow::anyhow!("ONNX inference failed (batch={}, len={}): {}", batch_size, max_len, e));
+            }
+        };
 
         // Extract embeddings (last_hidden_state or pooler_output)
+        eprintln!("📤 Extracting output tensor...");
         let embeddings_tensor = outputs
             .get("last_hidden_state")
             .or_else(|| outputs.get("pooler_output"))
             .context("No embedding output found in model")?;
 
+        eprintln!("✅ Found output tensor");
+
         // Convert to Vec<Vec<f32>>
+        eprintln!("🔄 Extracting tensor data...");
         let (shape, data) = embeddings_tensor
-            .try_extract_tensor()
-            .map_err(|e| anyhow::anyhow!("Failed to extract tensor: {}", e))?;
+            .try_extract_tensor::<f32>()
+            .map_err(|e| {
+                eprintln!("❌ Failed to extract tensor: {}", e);
+                anyhow::anyhow!("Failed to extract tensor: {}", e)
+            })?;
 
-        // Convert to Array2
+        eprintln!("✅ Tensor extracted, shape: {:?}", shape.as_ref());
+
+        // The model returns [batch_size, sequence_length, hidden_dim]
+        // We need to do mean pooling over sequence_length to get [batch_size, hidden_dim]
         let dims = shape.as_ref();
-        let embeddings_array = Array2::from_shape_vec(
-            (dims[0] as usize, dims[1] as usize),
-            data.to_vec()
-        )?;
 
-        // Mean pooling (if last_hidden_state)
+        if dims.len() != 3 {
+            return Err(anyhow::anyhow!("Expected 3D tensor, got shape: {:?}", dims));
+        }
+
+        let batch = dims[0] as usize;
+        let seq_len = dims[1] as usize;
+        let hidden_dim = dims[2] as usize;
+
+        eprintln!("🔄 Creating Array3 with shape: [{}, {}, {}]", batch, seq_len, hidden_dim);
+
+        use ndarray::Array3;
+        let embeddings_array = Array3::from_shape_vec(
+            (batch, seq_len, hidden_dim),
+            data.to_vec()
+        ).map_err(|e| {
+            eprintln!("❌ Failed to create Array3: {}", e);
+            anyhow::anyhow!("Failed to create Array3: {}", e)
+        })?;
+
+        eprintln!("✅ Array3 created, doing mean pooling...");
+
+        // Mean pooling over sequence dimension (axis 1)
         let mut result = Vec::new();
         for i in 0..batch_size {
-            let row = embeddings_array.row(i);
-            let embedding: Vec<f32> = row.to_vec();
-            
-            // Normalize (L2 normalization)
-            let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let normalized: Vec<f32> = embedding.iter().map(|x| x / norm).collect();
-            
+            let sequence = embeddings_array.slice(ndarray::s![i, .., ..]);
+
+            // Mean pooling: average across all tokens
+            let mut pooled = vec![0.0f32; hidden_dim];
+            for token_idx in 0..seq_len {
+                for dim_idx in 0..hidden_dim {
+                    pooled[dim_idx] += sequence[[token_idx, dim_idx]];
+                }
+            }
+            for val in pooled.iter_mut() {
+                *val /= seq_len as f32;
+            }
+
+            // L2 normalization
+            let norm: f32 = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let normalized: Vec<f32> = if norm > 0.0 {
+                pooled.iter().map(|x| x / norm).collect()
+            } else {
+                pooled
+            };
+
             result.push(normalized);
         }
+
+        eprintln!("✅ Mean pooling complete, {} embeddings of dim {}", result.len(), result[0].len());
 
         Ok(result)
     }
