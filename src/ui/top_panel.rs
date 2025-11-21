@@ -41,9 +41,9 @@ pub fn render_top_panel(ctx: &egui::Context, app: &mut XFinderApp) {
                     ui.label("Indexation classique...");
                 }
 
-                if app.semantic_indexing_in_progress {
+                if app.vector_indexing_in_progress {
                     ui.spinner();
-                    ui.label(format!("Indexation IA ({} fichiers)...", app.semantic_stats.files_indexed));
+                    ui.label(format!("Indexation IA ({} fichiers)...", app.vector_indexed_count));
                 }
             });
         });

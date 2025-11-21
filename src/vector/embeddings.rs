@@ -2,8 +2,8 @@
 // ONNX-based embedding generator (Pure Rust)
 
 use anyhow::{Context, Result};
-use ndarray::{Array1, Array2};
-use ort::{Session, Value};
+use ndarray::Array2;
+use ort::session::Session;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -34,16 +34,15 @@ impl EmbeddingGenerator {
         tokenizer_path: P,
         model_name: &str,
     ) -> Result<Self> {
-        // Load ONNX model
+        // Load ONNX model (ort 2.0 API)
+        use std::fs;
+        let model_bytes = fs::read(model_path.as_ref())
+            .with_context(|| format!("Failed to read model file: {}", model_path.as_ref().display()))?;
+
         let session = Session::builder()
-            .context("Failed to create ONNX session builder")?
-            .with_model_from_file(model_path.as_ref())
-            .with_context(|| {
-                format!(
-                    "Failed to load ONNX model from: {}",
-                    model_path.as_ref().display()
-                )
-            })?;
+            .map_err(|e| anyhow::anyhow!("Failed to create session builder: {}", e))?
+            .commit_from_memory(&model_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to load ONNX model: {}", e))?;
 
         // Load tokenizer
         let tokenizer = Tokenizer::from_file(tokenizer_path.as_ref())
@@ -71,7 +70,7 @@ impl EmbeddingGenerator {
     ///
     /// # Returns
     /// Embedding vector (dimension = self.dim)
-    pub fn encode(&self, text: &str) -> Result<Vec<f32>> {
+    pub fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
         let results = self.encode_batch(&[text])?;
         results
             .into_iter()
@@ -86,7 +85,7 @@ impl EmbeddingGenerator {
     ///
     /// # Returns
     /// Vec of embedding vectors
-    pub fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    pub fn encode_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -146,15 +145,29 @@ impl EmbeddingGenerator {
             token_type_ids,
         )?;
 
-        // Run inference
+        // Run inference (ort 2.0 API)
+        use ort::value::Value;
+
+        // Convert Array2 to (shape, Vec<T>) format for ORT
+        let input_ids_vec = input_ids_array.into_raw_vec();
+        let attention_mask_vec = attention_mask_array.into_raw_vec();
+        let token_type_ids_vec = token_type_ids_array.into_raw_vec();
+
+        let input_ids_value = Value::from_array(([batch_size, max_len], input_ids_vec))
+            .map_err(|e| anyhow::anyhow!("Failed to create input_ids tensor: {}", e))?;
+        let attention_mask_value = Value::from_array(([batch_size, max_len], attention_mask_vec))
+            .map_err(|e| anyhow::anyhow!("Failed to create attention_mask tensor: {}", e))?;
+        let token_type_ids_value = Value::from_array(([batch_size, max_len], token_type_ids_vec))
+            .map_err(|e| anyhow::anyhow!("Failed to create token_type_ids tensor: {}", e))?;
+
         let outputs = self
             .session
             .run(ort::inputs![
-                "input_ids" => Value::from_array(input_ids_array)?,
-                "attention_mask" => Value::from_array(attention_mask_array)?,
-                "token_type_ids" => Value::from_array(token_type_ids_array)?,
-            ]?)
-            .context("ONNX inference failed")?;
+                "input_ids" => input_ids_value,
+                "attention_mask" => attention_mask_value,
+                "token_type_ids" => token_type_ids_value,
+            ])
+            .map_err(|e| anyhow::anyhow!("ONNX inference failed: {}", e))?;
 
         // Extract embeddings (last_hidden_state or pooler_output)
         let embeddings_tensor = outputs
@@ -163,11 +176,16 @@ impl EmbeddingGenerator {
             .context("No embedding output found in model")?;
 
         // Convert to Vec<Vec<f32>>
-        let embeddings_array: Array2<f32> = embeddings_tensor
-            .try_extract_tensor()?
-            .view()
-            .to_owned()
-            .into_dimensionality()?;
+        let (shape, data) = embeddings_tensor
+            .try_extract_tensor()
+            .map_err(|e| anyhow::anyhow!("Failed to extract tensor: {}", e))?;
+
+        // Convert to Array2
+        let dims = shape.as_ref();
+        let embeddings_array = Array2::from_shape_vec(
+            (dims[0] as usize, dims[1] as usize),
+            data.to_vec()
+        )?;
 
         // Mean pooling (if last_hidden_state)
         let mut result = Vec::new();

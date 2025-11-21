@@ -21,11 +21,11 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
                 );
 
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    app.perform_semantic_search();
+                    app.perform_vector_search();
                 }
 
                 if ui.button("🔍 Rechercher").clicked() {
-                    app.perform_semantic_search();
+                    app.perform_vector_search();
                 }
             });
 
@@ -101,7 +101,7 @@ fn render_suggestions(ui: &mut egui::Ui, app: &mut XFinderApp) {
         for suggestion in suggestions {
             if ui.button(format!("💬 {}", suggestion)).clicked() {
                 app.assist_me_query = suggestion.to_string();
-                app.perform_semantic_search();
+                app.perform_vector_search();
             }
             ui.add_space(5.0);
         }
@@ -114,12 +114,12 @@ fn render_suggestions(ui: &mut egui::Ui, app: &mut XFinderApp) {
         ui.horizontal(|ui| {
             if ui.button("🚀 Démarrer l'indexation sémantique").clicked() {
                 // Trigger semantic indexing
-                app.start_semantic_indexing();
+                app.start_vector_indexing();
             }
 
-            if app.semantic_indexing_in_progress {
+            if app.vector_indexing_in_progress {
                 ui.spinner();
-                ui.label(format!("📊 {} fichiers indexés", app.semantic_stats.files_indexed));
+                ui.label(format!("📊 {} fichiers indexés", app.vector_indexed_count));
             }
         });
 

@@ -303,38 +303,27 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
     // Statut sémantique
     ui.label(format!(
         "Etat: {}",
-        if app.is_semantic_initialized() {
+        if app.is_vector_initialized() {
             "Initialisé"
         } else {
             "Non initialisé"
         }
     ));
 
-    if app.is_semantic_initialized() {
-        ui.label(format!("Fichiers indexés: {}", app.semantic_stats.files_indexed));
-        ui.label(format!("Chunks créés: {}", app.semantic_stats.chunks_created));
+    if app.is_vector_initialized() {
+        ui.label(format!("Fichiers indexés: {}", app.vector_indexed_count));
+        ui.label(format!("Chunks créés: {}", app.vector_total_chunks));
 
-        if app.semantic_stats.errors > 0 {
-            ui.colored_label(
-                egui::Color32::from_rgb(220, 53, 69),
-                format!("Erreurs: {}", app.semantic_stats.errors)
-            );
-        }
+
 
         // Progress bar si indexation en cours
-        if app.semantic_indexing_in_progress {
+        if app.vector_indexing_in_progress {
             ui.add_space(5.0);
             ui.label("Indexation en cours...");
 
-            if let Some(ref current_file) = app.semantic_stats.current_file {
-                ui.small(current_file).on_hover_text(current_file);
-            }
-
-            // Spinner animé
-            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("{} fichiers", app.semantic_stats.files_indexed));
+                ui.label(format!("{} fichiers", app.vector_indexed_count));
             });
         }
     }
@@ -346,15 +335,15 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
     // Actions
     ui.label("Actions:");
 
-    if !app.is_semantic_initialized() {
+    if !app.is_vector_initialized() {
         if ui.button("🚀 Initialiser Assist Me").clicked() {
-            app.init_semantic_indexing();
+            app.init_vector_search();
         }
         ui.small("Charge le modèle d'embeddings (all-MiniLM-L6-v2)");
     } else {
         ui.horizontal(|ui| {
             if ui.button("📚 Indexer maintenant").clicked() {
-                app.start_semantic_indexing();
+                app.start_vector_indexing();
             }
 
             if app.semantic_indexing_in_progress {

@@ -13,7 +13,7 @@ use crate::audio_player::AudioPlayer;
 use crate::database::Database;
 use crate::config::AppConfig;
 use crate::system::{SystemTray, Scheduler, restore_window, hide_from_taskbar, show_in_taskbar};
-use crate::semantic::{SemanticIndexer, BackgroundIndexer, IndexingStats};
+use crate::vector::{VectorSearchEngine, SearchResult as VectorSearchResult};
 use std::sync::Mutex;
 use chrono::NaiveDate;
 
@@ -206,11 +206,11 @@ pub struct XFinderApp {
     pub assist_me_results: Vec<AssistMeSource>,  // Sources trouvées avec scores
     pub assist_me_loading: bool,           // Recherche sémantique en cours
     search_results_rx: Option<Receiver<Vec<AssistMeSource>>>,  // Channel pour résultats
-    // Semantic indexing (Assist Me backend)
-    semantic_indexer: Option<Arc<Mutex<SemanticIndexer>>>,
-    background_indexer: Option<BackgroundIndexer>,
-    pub semantic_indexing_in_progress: bool,
-    pub semantic_stats: IndexingStats,
+    // Vector search engine (Assist Me backend)
+    vector_engine: Option<Arc<Mutex<VectorSearchEngine>>>,
+    pub vector_indexing_in_progress: bool,
+    pub vector_indexed_count: usize,
+    pub vector_total_chunks: usize,
     // System integration
     pub system_tray: Option<SystemTray>,
     pub scheduler: Option<Scheduler>,
@@ -313,11 +313,11 @@ impl Default for XFinderApp {
             assist_me_results: Vec::new(),
             assist_me_loading: false,
             search_results_rx: None,
-            // Semantic indexing (lazy loaded si Assist Me activé)
-            semantic_indexer: None,
-            background_indexer: None,
-            semantic_indexing_in_progress: false,
-            semantic_stats: IndexingStats::default(),
+            // Vector search (lazy loaded si Assist Me activé)
+            vector_engine: None,
+            vector_indexing_in_progress: false,
+            vector_indexed_count: 0,
+            vector_total_chunks: 0,
             // System integration
             system_tray: None,  // ⚡ Lazy loaded
             scheduler: None,  // Sera initialisé après si activé dans la config
@@ -381,12 +381,14 @@ impl XFinderApp {
 
     /// Initialise le système d'indexation sémantique (Assist Me)
     /// Appelé à la demande quand l'utilisateur active le mode Assist Me
-    pub fn init_semantic_indexing(&mut self) {
-        println!("🔧 init_semantic_indexing() called");
+    /// Initialise le système de recherche vectorielle (Assist Me)  
+    /// Appelé à la demande quand l'utilisateur active le mode Assist Me
+    pub fn init_vector_search(&mut self) {
+        println!("🔧 init_vector_search() called");
 
         // Si déjà initialisé, ne rien faire
-        if self.semantic_indexer.is_some() {
-            println!("ℹ️  Semantic system already initialized, skipping");
+        if self.vector_engine.is_some() {
+            println!("ℹ️  Vector search already initialized, skipping");
             return;
         }
 
@@ -395,107 +397,107 @@ impl XFinderApp {
             println!("⚠️  Assist Me is DISABLED in config (assist_me.enabled = false)");
             println!("💡 Enabling it automatically for this session...");
             self.config.assist_me.enabled = true;
-            // Ne pas return, on continue l'init
         }
 
-        println!("📍 LEANN index path: {}", self.config.assist_me.leann_index_path);
-        println!("📍 Model: all-MiniLM-L6-v2");
-        println!("🔄 Creating SemanticIndexer...");
+        // Chemins du modèle ONNX et de l'index HNSW
+        let model_path = PathBuf::from("models/model.onnx");
+        let tokenizer_path = PathBuf::from("models/tokenizer.json");
+        let index_path = dirs::home_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .join(".xfinder_index")
+            .join("hnsw_index.bin");
 
-        // Chemin de l'index LEANN
-        let leann_index_path = &self.config.assist_me.leann_index_path;
-        let model_name = "all-MiniLM-L6-v2"; // TODO: from config
+        println!("📍 ONNX model: {}", model_path.display());
+        println!("� Token izer: {}", tokenizer_path.display());
+        println!("📍 HNSW index: {}", index_path.display());
 
-        // Créer le SemanticIndexer
-        println!("🔄 Calling SemanticIndexer::new()...");
-        match SemanticIndexer::new(leann_index_path, model_name) {
-            Ok(mut indexer) => {
-                println!("✅ SemanticIndexer created successfully!");
+        // Vérifier que le modèle ONNX existe
+        if !model_path.exists() || !tokenizer_path.display() {
+            self.assist_me_error = Some(
+                "❌ Modèle ONNX introuvable. Lancez: python scripts/export_onnx.py".to_string()
+            );
+            eprintln!("❌ ONNX model not found at: {}", model_path.display());
+            eprintln!("💡 Run: python scripts/export_onnx.py");
+            return;
+        }
 
-                // Attacher la database au semantic indexer
-                if let Some(ref db) = self.database {
-                    println!("🔗 Attaching database to SemanticIndexer...");
-                    indexer.set_database(Arc::clone(db));
-                }
-
-                let indexer_arc = Arc::new(Mutex::new(indexer));
-
-                // Démarrer le BackgroundIndexer
-                let batch_size = self.config.assist_me.batch_size;
-                println!("🔄 Starting BackgroundIndexer (batch_size={})...", batch_size);
-                match BackgroundIndexer::start(Arc::clone(&indexer_arc), batch_size) {
-                    Ok(bg_indexer) => {
-                        println!("✅ BackgroundIndexer started successfully!");
-                        self.semantic_indexer = Some(indexer_arc);
-                        self.background_indexer = Some(bg_indexer);
+        // Créer le VectorSearchEngine
+        println!("� Creating VectorSearchEngine...");
+        match self.database.as_ref() {
+            Some(db) => {
+                match VectorSearchEngine::new(
+                    model_path,
+                    tokenizer_path,
+                    index_path,
+                    Arc::clone(db),
+                ) {
+                    Ok(engine) => {
+                        println!("✅ VectorSearchEngine created successfully!");
+                        self.vector_engine = Some(Arc::new(Mutex::new(engine)));
                         self.assist_me_error = Some("✅ Assist Me initialisé (prêt à indexer)".to_string());
-                        println!("✅ ✅ ✅ Semantic indexing system initialized successfully!");
+                        println!("✅ ✅ ✅ Vector search system initialized!");
                     }
                     Err(e) => {
-                        self.assist_me_error = Some(format!("❌ Erreur BackgroundIndexer: {}", e));
-                        eprintln!("❌ Failed to start BackgroundIndexer: {}", e);
+                        self.assist_me_error = Some(format!("❌ Erreur VectorSearchEngine: {}", e));
+                        eprintln!("❌ Failed to create VectorSearchEngine: {}", e);
                         eprintln!("   Details: {:?}", e);
                     }
                 }
             }
-            Err(e) => {
-                self.assist_me_error = Some(format!("❌ Erreur SemanticIndexer: {}. Vérifiez que Python + sentence-transformers + LEANN sont installés.", e));
-                eprintln!("❌ Failed to create SemanticIndexer: {}", e);
-                eprintln!("   Details: {:?}", e);
-                eprintln!("");
-                eprintln!("💡 PRÉREQUIS:");
-                eprintln!("   1. Python 3.8+ installé");
-                eprintln!("   2. pip install sentence-transformers");
-                eprintln!("   3. pip install leann");
-                eprintln!("");
+            None => {
+                self.assist_me_error = Some("❌ Database non initialisée".to_string());
+                eprintln!("❌ Database not initialized");
             }
         }
     }
 
     /// Démarre l'indexation sémantique des fichiers configurés
-    pub fn start_semantic_indexing(&mut self) {
-        println!("🚀 start_semantic_indexing() called");
+    /// Démarre l'indexation vectorielle des fichiers configurés
+    pub fn start_vector_indexing(&mut self) {
+        println!("🚀 start_vector_indexing() called");
 
-        // Initialiser le système sémantique si pas encore fait
-        if self.semantic_indexer.is_none() {
-            println!("⚙️  Semantic system not initialized, calling init_semantic_indexing()...");
-            self.init_semantic_indexing();
+        // Initialiser le système vectoriel si pas encore fait
+        if self.vector_engine.is_none() {
+            println!("⚙️  Vector system not initialized, calling init_vector_search()...");
+            self.init_vector_search();
         }
 
         // Vérifier que le système est bien initialisé
-        if self.semantic_indexer.is_none() || self.background_indexer.is_none() {
-            self.assist_me_error = Some("❌ Système sémantique non disponible".to_string());
-            eprintln!("❌ Semantic system not available after init");
+        if self.vector_engine.is_none() {
+            self.assist_me_error = Some("❌ Système vectoriel non disponible".to_string());
+            eprintln!("❌ Vector system not available after init");
             return;
         }
 
         // Éviter de lancer plusieurs indexations simultanées
-        if self.semantic_indexing_in_progress {
+        if self.vector_indexing_in_progress {
             println!("⚠️  Indexation already in progress, skipping");
             return;
         }
 
-        self.semantic_indexing_in_progress = true;
-        self.assist_me_error = Some("🚀 Indexation sémantique démarrée...".to_string());
-        println!("✅ Starting semantic indexing...");
+        self.vector_indexing_in_progress = true;
+        self.vector_indexed_count = 0;
+        self.assist_me_error = Some("🚀 Indexation vectorielle démarrée...".to_string());
+        println!("✅ Starting vector indexing...");
 
         // Collecter les fichiers à indexer
         use crate::search::FileScanner;
         let scanner = FileScanner::new();
 
-        // TODO: Utiliser config.assist_me.scan_paths quand dual-mode config sera implémenté
         let scan_paths = self.scan_paths.clone();
         let excluded_extensions = self.excluded_extensions.clone();
         let excluded_patterns = self.excluded_patterns.clone();
         let excluded_dirs = self.excluded_dirs.clone();
 
-        // Cloner le background_indexer pour le thread
-        let bg_indexer = self.background_indexer.as_ref().unwrap().clone();
+        // Cloner le vector_engine pour le thread
+        let vector_engine = self.vector_engine.as_ref().unwrap().clone();
+        let database = self.database.clone();
 
         // Lancer dans un thread séparé pour ne pas bloquer l'UI
         std::thread::spawn(move || {
-            println!("📂 Scanning {} paths for semantic indexing...", scan_paths.len());
+            println!("📂 Scanning {} paths for vector indexing...", scan_paths.len());
             let mut total_files = 0;
+            let mut total_chunks = 0;
 
             for (idx, path_str) in scan_paths.iter().enumerate() {
                 let scan_path = PathBuf::from(path_str);
@@ -506,24 +508,48 @@ impl XFinderApp {
                     continue;
                 }
 
-                // Scanner les fichiers (sans limite pour semantic)
+                // Scanner les fichiers
                 match scanner.scan_directory(
-                    &scan_path,
-                    usize::MAX, // Pas de limite
+                    & scan_path,
+                    usize::MAX,  // Pas de limite
                     &excluded_extensions,
                     &excluded_patterns,
                     &excluded_dirs
                 ) {
                     Ok(files) => {
                         println!("✅ Found {} files in {}", files.len(), path_str);
+                        
                         for file_entry in files {
-                            // Enqueue le fichier pour indexation sémantique
-                            if let Err(e) = bg_indexer.enqueue_file(file_entry.path.clone()) {
-                                eprintln!("❌ Failed to enqueue {}: {}", file_entry.path, e);
-                            } else {
-                                total_files += 1;
-                                if total_files % 100 == 0 {
-                                    println!("📊 Enqueued {} files so far...", total_files);
+                            // Lire le contenu du fichier
+                            match std::fs::read_to_string(&file_entry.path) {
+                                Ok(content) => {
+                                    // Générer file_id unique
+                                    let file_id = blake3::hash(file_entry.path.as_bytes()).to_hex();
+                                    let file_id_num: i64 = file_id[..16].bytes()
+                                        .fold(0i64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as i64));
+
+                                    // Save mapping file_id → path dans database
+                                    if let Some(ref db) = database {
+                                        let _ = db.upsert_semantic_file_mapping(file_id_num, &file_entry.path);
+                                    }
+
+                                    // Indexer le fichier
+                                    match vector_engine.lock().unwrap().index_file(file_id_num, &content) {
+                                        Ok(chunk_count) => {
+                                            total_chunks += chunk_count;
+                                            total_files += 1;
+                                            if total_files % 10 == 0 {
+                                                println!("📊 Indexed {} files ({} chunks)...", total_files, total_chunks);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!("❌ Failed to index {}: {}", file_entry.path, e);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    // Fichier binaire ou erreur de lecture, skip
+                                    eprintln!("⚠️  Skipping {} (read error): {}", file_entry.path, e);
                                 }
                             }
                         }
@@ -534,13 +560,20 @@ impl XFinderApp {
                 }
             }
 
-            println!("✅ {} fichiers envoyés pour indexation sémantique", total_files);
+            println!("✅ Indexation terminée: {} fichiers, {} chunks", total_files, total_chunks);
+            
+            // Sauvegarder l'index HNSW
+            if let Err(e) = vector_engine.lock().unwrap().save() {
+                eprintln!("❌ Failed to save HNSW index: {}", e);
+            } else {
+                println!("💾 HNSW index saved successfully");
+            }
         });
     }
 
-    /// Vérifie si le système sémantique est initialisé
-    pub fn is_semantic_initialized(&self) -> bool {
-        self.semantic_indexer.is_some()
+    /// Vérifie si le système vectoriel est initialisé
+    pub fn is_vector_initialized(&self) -> bool {
+        self.vector_engine.is_some()
     }
 
     /// Sauvegarde la configuration actuelle dans le fichier TOML
@@ -1082,16 +1115,16 @@ impl XFinderApp {
         }
     }
 
-    /// Effectue une recherche sémantique (Assist Me)
-    pub fn perform_semantic_search(&mut self) {
+    /// Effectue une recherche vectorielle (Assist Me)
+    pub fn perform_vector_search(&mut self) {
         // Vérifier qu'il y a une query
         if self.assist_me_query.trim().is_empty() {
             return;
         }
 
-        // Vérifier que le système sémantique est initialisé
-        if self.semantic_indexer.is_none() {
-            self.assist_me_error = Some("❌ Système sémantique non initialisé. Cliquez sur 'Démarrer l'indexation'.".to_string());
+        // Vérifier que le système vectoriel est initialisé
+        if self.vector_engine.is_none() {
+            self.assist_me_error = Some("❌ Système vectoriel non initialisé. Cliquez sur 'Démarrer l'indexation'.".to_string());
             return;
         }
 
@@ -1099,7 +1132,7 @@ impl XFinderApp {
         self.assist_me_results.clear();
 
         let query = self.assist_me_query.clone();
-        let indexer = self.semantic_indexer.as_ref().unwrap().clone();
+        let vector_engine = self.vector_engine.as_ref().unwrap().clone();
         let database = self.database.clone();
 
         // Créer un channel pour recevoir les résultats
@@ -1110,21 +1143,16 @@ impl XFinderApp {
         std::thread::spawn(move || {
             println!("🔍 Searching for: '{}'", query);
 
-            match indexer.lock().unwrap().search(&query, 10) {
+            match vector_engine.lock().unwrap().search(&query, 10) {
                 Ok(results) => {
-                    println!("✅ Found {} chunks", results.len());
+                    println!("✅ Found {} results", results.len());
 
                     let mut sources = Vec::new();
 
-                    for (chunk_id, distance) in &results {
-                        let (file_id, chunk_index) = crate::semantic::SemanticIndexer::decode_chunk_id(*chunk_id);
-
-                        // Convertir distance en score (0-1, plus haut = meilleur)
-                        let score = 1.0 / (1.0 + distance);
-
+                    for result in results {
                         // Récupérer le vrai chemin du fichier depuis database
                         let (file_path, filename) = match database.as_ref().and_then(|db| {
-                            db.with_conn(|conn| crate::database::queries::get_path_by_file_id(conn, file_id)).ok().flatten()
+                            db.with_conn(|conn| crate::database::queries::get_path_by_file_id(conn, result.file_id)).ok().flatten()
                         }) {
                             Some(path) => {
                                 let filename = std::path::Path::new(&path)
@@ -1136,13 +1164,13 @@ impl XFinderApp {
                             }
                             None => {
                                 // Fallback si le mapping n'existe pas ou pas de DB
-                                (format!("file_{}.txt", file_id), format!("Document_{}", file_id))
+                                (format!("file_{}.txt", result.file_id), format!("Document_{}", result.file_id))
                             }
                         };
 
                         // Récupérer le vrai texte du chunk depuis database
                         let excerpt = match database.as_ref().and_then(|db| {
-                            db.with_conn(|conn| crate::database::queries::get_chunk_by_id(conn, *chunk_id)).ok().flatten()
+                            db.with_conn(|conn| crate::database::queries::get_chunk_by_id(conn, result.chunk_id)).ok().flatten()
                         }) {
                             Some(chunk) => {
                                 // Limiter la longueur de l'excerpt à 200 caractères
@@ -1154,8 +1182,8 @@ impl XFinderApp {
                                 }
                             }
                             None => {
-                                // Fallback si le chunk n'existe pas dans la DB ou pas de DB
-                                format!("Chunk #{} (score: {:.3})", chunk_index, score)
+                                // Fallback: utiliser le texte du résultat
+                                result.text.clone()
                             }
                         };
 
@@ -1163,8 +1191,8 @@ impl XFinderApp {
                             file_path,
                             filename,
                             excerpt,
-                            score,
-                            chunk_index,
+                            score: result.score,
+                            chunk_index: result.chunk_index,
                         });
                     }
 
@@ -1174,7 +1202,7 @@ impl XFinderApp {
                     }
                 }
                 Err(e) => {
-                    eprintln!("❌ Semantic search error: {}", e);
+                    eprintln!("❌ Vector search error: {}", e);
                     // Envoyer un vec vide pour signaler la fin
                     let _ = tx.send(Vec::new());
                 }
@@ -1201,29 +1229,6 @@ impl XFinderApp {
         }
     }
 
-    /// Traite les statistiques d'indexation sémantique
-    fn process_semantic_indexing_stats(&mut self) {
-        if let Some(ref bg_indexer) = self.background_indexer {
-            let stats = bg_indexer.stats();
-            self.semantic_stats = stats.clone();
-
-            // Si plus d'indexation en cours et qu'on était en train d'indexer
-            if self.semantic_indexing_in_progress && !stats.is_indexing {
-                // Vérifier si vraiment terminé (pas juste entre deux fichiers)
-                // On considère terminé si le fichier courant est vide
-                if stats.current_file.is_none() {
-                    self.semantic_indexing_in_progress = false;
-                    self.assist_me_error = Some(format!(
-                        "✅ Indexation sémantique terminée: {} fichiers, {} chunks",
-                        stats.files_indexed,
-                        stats.chunks_created
-                    ));
-                    println!("✅ Semantic indexing completed: {} files, {} chunks",
-                             stats.files_indexed, stats.chunks_created);
-                }
-            }
-        }
-    }
 }
 
 impl eframe::App for XFinderApp {

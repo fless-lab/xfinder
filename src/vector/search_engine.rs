@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::database::Database;
 use crate::vector::{VectorIndex, EmbeddingGenerator, Chunker, ChunkConfig};
@@ -12,9 +12,9 @@ use crate::vector::{VectorIndex, EmbeddingGenerator, Chunker, ChunkConfig};
 pub struct VectorSearchEngine {
     /// HNSW vector index
     index: VectorIndex,
-    
-    /// Embedding generator
-    embeddings: Arc<EmbeddingGenerator>,
+
+    /// Embedding generator (wrapped in Mutex for interior mutability)
+    embeddings: Arc<Mutex<EmbeddingGenerator>>,
     
     /// Text chunker
     chunker: Chunker,
@@ -63,16 +63,16 @@ impl VectorSearchEngine {
         database: Arc<Database>,
     ) -> Result<Self> {
         // Load embedding model
-        let embeddings = Arc::new(
+        let embeddings = Arc::new(Mutex::new(
             EmbeddingGenerator::new(
                 model_path,
                 tokenizer_path,
                 "all-MiniLM-L6-v2",
             )
             .context("Failed to load embedding model")?
-        );
+        ));
 
-        let dim = embeddings.dimension();
+        let dim = embeddings.lock().unwrap().dimension();
 
         // Create or load HNSW index
         let mut index = if index_path.as_ref().exists() {
@@ -121,7 +121,7 @@ impl VectorSearchEngine {
         let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
 
         // Generate embeddings in batch (more efficient)
-        let embeddings = self.embeddings.encode_batch(&chunk_texts)
+        let embeddings = self.embeddings.lock().unwrap().encode_batch(&chunk_texts)
             .context("Failed to generate embeddings")?;
 
         // Insert chunks into database and HNSW index
@@ -157,7 +157,7 @@ impl VectorSearchEngine {
     /// Vec of search results sorted by relevance
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResult>> {
         // Generate query embedding
-        let query_embedding = self.embeddings.encode(query)
+        let query_embedding = self.embeddings.lock().unwrap().encode(query)
             .context("Failed to generate query embedding")?;
 
         // Search HNSW index
@@ -230,7 +230,7 @@ impl VectorSearchEngine {
         VectorSearchStats {
             num_chunks: self.num_chunks(),
             embedding_dim: self.dim,
-            model_name: self.embeddings.model_name().to_string(),
+            model_name: self.embeddings.lock().unwrap().model_name().to_string(),
         }
     }
 }

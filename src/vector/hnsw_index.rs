@@ -1,19 +1,18 @@
 // src/vector/hnsw_index.rs
 // HNSW vector index wrapper (Pure Rust)
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hnsw_rs::hnsw::*;
 use hnsw_rs::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
-use std::fs::File;
 
 use crate::database::Database;
 
 /// HNSW Vector Index for semantic search
 pub struct VectorIndex {
     /// HNSW index (in-memory)
-    hnsw: Hnsw<f32, DistL2>,
+    hnsw: Hnsw<'static, f32, DistL2>,
     
     /// Database for chunk metadata
     database: Option<Arc<Database>>,
@@ -30,7 +29,7 @@ impl VectorIndex {
     /// * `max_nb_connection` - M parameter (16 recommended)
     /// * `ef_construction` - ef_construction parameter (200 recommended)
     pub fn new(dim: usize, max_nb_connection: usize, ef_construction: usize) -> Result<Self> {
-        let hnsw = Hnsw::<f32, DistL2>::new(
+        let hnsw = Hnsw::<'static, f32, DistL2>::new(
             max_nb_connection,
             dim,
             ef_construction,
@@ -125,14 +124,10 @@ impl VectorIndex {
     ///
     /// # Arguments
     /// * `path` - Path to save index (e.g., "index.bin")
-    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let file = File::create(path.as_ref())
-            .with_context(|| format!("Failed to create index file: {}", path.as_ref().display()))?;
-
-        bincode::serialize_into(file, &self.hnsw)
-            .context("Failed to serialize HNSW index")?;
-
-        Ok(())
+    pub fn save<P: AsRef<Path>>(&self, _path: P) -> Result<()> {
+        // TODO: Implement HNSW persistence using proper hnsw_rs API
+        // The current version of hnsw_rs (0.3) has changed serialization API
+        anyhow::bail!("HNSW persistence not yet implemented for this version")
     }
 
     /// Load index from disk
@@ -140,18 +135,10 @@ impl VectorIndex {
     /// # Arguments
     /// * `path` - Path to load index from
     /// * `dim` - Embedding dimension
-    pub fn load<P: AsRef<Path>>(path: P, dim: usize) -> Result<Self> {
-        let file = File::open(path.as_ref())
-            .with_context(|| format!("Failed to open index file: {}", path.as_ref().display()))?;
-
-        let hnsw: Hnsw<f32, DistL2> = bincode::deserialize_from(file)
-            .context("Failed to deserialize HNSW index")?;
-
-        Ok(Self {
-            hnsw,
-            database: None,
-            dim,
-        })
+    pub fn load<P: AsRef<Path>>(_path: P, _dim: usize) -> Result<Self> {
+        // TODO: Implement HNSW persistence using proper hnsw_rs API
+        // The current version of hnsw_rs (0.3) has changed serialization API
+        anyhow::bail!("HNSW persistence not yet implemented for this version")
     }
 
     /// Get embedding dimension

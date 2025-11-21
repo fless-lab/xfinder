@@ -41,10 +41,9 @@ global-hotkey = "0.5"
 
 # === Vector Search (HNSW - Pure Rust) ===
 hnsw_rs = "0.3"
-instant-distance = "0.6"
 
 # === Embeddings (ONNX Runtime) ===
-ort = { version = "2.0", default-features = false, features = ["half", "download-binaries"] }
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["half", "download-binaries"] }
 tokenizers = "0.15"
 ndarray = "0.15"
 
@@ -65,3 +64,4 @@ tempfile = "3.8"
 [profile.release]
 opt-level = 3
 strip = true
+
