@@ -346,7 +346,7 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
                 app.start_vector_indexing();
             }
 
-            if app.semantic_indexing_in_progress {
+            if app.vector_indexing_in_progress {
                 ui.label("En cours...");
             }
         });

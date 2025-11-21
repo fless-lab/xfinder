@@ -412,7 +412,7 @@ impl XFinderApp {
         println!("📍 HNSW index: {}", index_path.display());
 
         // Vérifier que le modèle ONNX existe
-        if !model_path.exists() || !tokenizer_path.display() {
+        if !model_path.exists() || !tokenizer_path.exists() {
             self.assist_me_error = Some(
                 "❌ Modèle ONNX introuvable. Lancez: python scripts/export_onnx.py".to_string()
             );
@@ -1115,6 +1115,13 @@ impl XFinderApp {
         }
     }
 
+    /// Traiter les statistiques d'indexation sémantique/vectorielle
+    fn process_semantic_indexing_stats(&mut self) {
+        // Pour l'instant, cette méthode est un stub
+        // TODO: Implémenter le suivi de progression de l'indexation vectorielle
+        // via un channel si nécessaire
+    }
+
     /// Effectue une recherche vectorielle (Assist Me)
     pub fn perform_vector_search(&mut self) {
         // Vérifier qu'il y a une query
@@ -1192,7 +1199,7 @@ impl XFinderApp {
                             filename,
                             excerpt,
                             score: result.score,
-                            chunk_index: result.chunk_index,
+                            chunk_index: (result.chunk_id % 1_000_000) as usize,
                         });
                     }
 
@@ -1290,7 +1297,7 @@ impl eframe::App for XFinderApp {
         render_statistics_modal(ctx, self);
 
         // Redemander un repaint pour traiter les événements en continu
-        if self.watchdog_enabled || self.indexing_in_progress || self.semantic_indexing_in_progress {
+        if self.watchdog_enabled || self.indexing_in_progress || self.vector_indexing_in_progress {
             ctx.request_repaint();
         } else if self.system_tray.is_some() || self.hotkey_manager.is_some() {
             // Pour le tray et hotkey, utiliser un délai de 200ms pour économiser les ressources

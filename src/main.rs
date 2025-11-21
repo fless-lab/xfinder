@@ -11,7 +11,7 @@ mod database;
 mod config;
 mod system;
 mod hash;
-mod semantic;
+mod vector;
 
 // Tests désactivés temporairement (à corriger)
 // #[cfg(test)]
