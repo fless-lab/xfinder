@@ -1,0 +1,260 @@
+// src/vector/search_engine.rs
+// High-level orchestrator for vector search (Assist Me mode)
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::database::Database;
+use crate::vector::{VectorIndex, EmbeddingGenerator, Chunker, ChunkConfig};
+
+/// Vector search engine for semantic "Assist Me" queries
+pub struct VectorSearchEngine {
+    /// HNSW vector index
+    index: VectorIndex,
+    
+    /// Embedding generator
+    embeddings: Arc<EmbeddingGenerator>,
+    
+    /// Text chunker
+    chunker: Chunker,
+    
+    /// Database for metadata
+    database: Arc<Database>,
+    
+    /// Path to persist index
+    index_path: PathBuf,
+    
+    /// Embedding dimension
+    dim: usize,
+}
+
+/// Search result with score
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    /// Chunk ID
+    pub chunk_id: i64,
+    
+    /// File ID
+    pub file_id: i64,
+    
+    /// Chunk text
+    pub text: String,
+    
+    /// File path
+    pub file_path: String,
+    
+    /// Similarity score (0.0-1.0, higher = more similar)
+    pub score: f32,
+}
+
+impl VectorSearchEngine {
+    /// Create new vector search engine
+    ///
+    /// # Arguments
+    /// * `model_path` - Path to ONNX model
+    /// * `tokenizer_path` - Path to tokenizer.json
+    /// * `index_path` - Path to save/load HNSW index
+    /// * `database` - SQLite database
+    pub fn new<P: AsRef<Path>>(
+        model_path: P,
+        tokenizer_path: P,
+        index_path: P,
+        database: Arc<Database>,
+    ) -> Result<Self> {
+        // Load embedding model
+        let embeddings = Arc::new(
+            EmbeddingGenerator::new(
+                model_path,
+                tokenizer_path,
+                "all-MiniLM-L6-v2",
+            )
+            .context("Failed to load embedding model")?
+        );
+
+        let dim = embeddings.dimension();
+
+        // Create or load HNSW index
+        let mut index = if index_path.as_ref().exists() {
+            println!("📂 Loading existing HNSW index from: {}", index_path.as_ref().display());
+            VectorIndex::load(&index_path, dim)
+                .context("Failed to load HNSW index")?
+        } else {
+            println!("🆕 Creating new HNSW index");
+            VectorIndex::new(dim, 16, 200)
+                .context("Failed to create HNSW index")?
+        };
+
+        index.set_database(Arc::clone(&database));
+
+        // Create chunker with default config
+        let chunker = Chunker::new();
+
+        Ok(Self {
+            index,
+            embeddings,
+            chunker,
+            database,
+            index_path: index_path.as_ref().to_path_buf(),
+            dim,
+        })
+    }
+
+    /// Index a file's content
+    ///
+    /// # Arguments
+    /// * `file_id` - Database file ID
+    /// * `content` - File text content
+    ///
+    /// # Returns
+    /// Number of chunks indexed
+    pub fn index_file(&mut self, file_id: i64, content: &str) -> Result<usize> {
+        // Chunk the content
+        let chunks = self.chunker.chunk(content)
+            .context("Failed to chunk text")?;
+
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+
+        // Extract chunk texts for batch embedding
+        let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+
+        // Generate embeddings in batch (more efficient)
+        let embeddings = self.embeddings.encode_batch(&chunk_texts)
+            .context("Failed to generate embeddings")?;
+
+        // Insert chunks into database and HNSW index
+        for (chunk, embedding) in chunks.iter().zip(embeddings.iter()) {
+            // Generate unique chunk_id: file_id * 1_000_000 + chunk_index
+            let chunk_id = file_id * 1_000_000 + chunk.index as i64;
+
+            // Save chunk to database
+            self.database.save_semantic_chunk(
+                chunk_id,
+                file_id,
+                chunk.index as i32,
+                &chunk.text,
+                chunk.start as i32,
+                chunk.end as i32,
+            )?;
+
+            // Add embedding to HNSW index
+            self.index.add_embedding(chunk_id, embedding)
+                .with_context(|| format!("Failed to add embedding for chunk {}", chunk_id))?;
+        }
+
+        Ok(chunks.len())
+    }
+
+    /// Search for similar content
+    ///
+    /// # Arguments
+    /// * `query` - Natural language query
+    /// * `top_k` - Number of results to return
+    ///
+    /// # Returns
+    /// Vec of search results sorted by relevance
+    pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResult>> {
+        // Generate query embedding
+        let query_embedding = self.embeddings.encode(query)
+            .context("Failed to generate query embedding")?;
+
+        // Search HNSW index
+        let raw_results = self.index.search(&query_embedding, top_k, 200)
+            .context("HNSW search failed")?;
+
+        // Fetch metadata from database
+        let mut results = Vec::new();
+        for (chunk_id, distance) in raw_results {
+            // Get chunk from database
+            if let Some(chunk) = self.database.get_semantic_chunk(chunk_id)? {
+                // Get file metadata
+                if let Some(file_meta) = self.database.get_file_metadata(chunk.file_id)? {
+                    // Convert distance to similarity score (0.0-1.0)
+                    // L2 distance: lower is better, convert to similarity
+                    let score = 1.0 / (1.0 + distance);
+
+                    results.push(SearchResult {
+                        chunk_id,
+                        file_id: chunk.file_id,
+                        text: chunk.text,
+                        file_path: file_meta.path,
+                        score,
+                    });
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Save HNSW index to disk
+    pub fn save(&self) -> Result<()> {
+        println!("💾 Saving HNSW index to: {}", self.index_path.display());
+        self.index.save(&self.index_path)
+            .context("Failed to save HNSW index")?;
+        Ok(())
+    }
+
+    /// Get number of indexed chunks
+    pub fn num_chunks(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Check if index is empty
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// Get embedding dimension
+    pub fn dimension(&self) -> usize {
+        self.dim
+    }
+
+    /// Delete chunks for a specific file
+    ///
+    /// # Arguments
+    /// * `file_id` - File ID to remove
+    pub fn remove_file(&mut self, file_id: i64) -> Result<()> {
+        // Note: HNSW doesn't support efficient removal
+        // For now, we just mark in database and rebuild index periodically
+        self.database.delete_semantic_chunks_for_file(file_id)?;
+        
+        // TODO: Implement index rebuild when too many deletions
+        Ok(())
+    }
+
+    /// Get statistics
+    pub fn stats(&self) -> VectorSearchStats {
+        VectorSearchStats {
+            num_chunks: self.num_chunks(),
+            embedding_dim: self.dim,
+            model_name: self.embeddings.model_name().to_string(),
+        }
+    }
+}
+
+/// Statistics for vector search
+#[derive(Debug, Clone)]
+pub struct VectorSearchStats {
+    pub num_chunks: usize,
+    pub embedding_dim: usize,
+    pub model_name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    #[ignore] // Requires ONNX model and database
+    fn test_search_engine_lifecycle() {
+        let temp_dir = tempdir().unwrap();
+        let index_path = temp_dir.path().join("test_index.bin");
+        
+        // This would require full setup with database and model
+        // Kept as integration test example
+    }
+}

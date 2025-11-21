@@ -174,6 +174,55 @@ impl Database {
     pub fn count_duplicates(&self) -> Result<(usize, u64)> {
         self.with_conn(|conn| queries::count_duplicates(conn))
     }
+
+    /// Save semantic chunk
+    pub fn save_semantic_chunk(
+        &self,
+        chunk_id: i64,
+        file_id: i64,
+        chunk_index: i32,
+        text: &str,
+        start_pos: i32,
+        end_pos: i32,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let chunk = queries::SemanticChunkRecord {
+            chunk_id,
+            file_id,
+            chunk_index: chunk_index as usize,
+            text: text.to_string(),
+            start_pos: start_pos as usize,
+            end_pos: end_pos as usize,
+            indexed_at: now,
+        };
+        self.with_conn(|conn| queries::insert_semantic_chunk(conn, &chunk))
+    }
+
+    /// Get semantic chunk by ID
+    pub fn get_semantic_chunk(&self, chunk_id: i64) -> Result<Option<queries::SemanticChunkRecord>> {
+        self.with_conn(|conn| queries::get_chunk_by_id(conn, chunk_id))
+    }
+
+    /// Get file metadata by ID (from file_id)
+    pub fn get_file_metadata(&self, file_id: i64) -> Result<Option<queries::FileRecord>> {
+        // We need to get path from semantic_file_mapping first, then get file
+        let path = self.with_conn(|conn| queries::get_path_by_file_id(conn, file_id))?;
+        if let Some(p) = path {
+            self.get_file_by_path(&p)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Delete chunks for a specific file
+    pub fn delete_semantic_chunks_for_file(&self, file_id: i64) -> Result<()> {
+        self.with_conn(|conn| queries::delete_chunks_by_file_id(conn, file_id))
+    }
+
+    /// Upsert semantic file mapping
+    pub fn upsert_semantic_file_mapping(&self, file_id: i64, path: &str) -> Result<()> {
+        self.with_conn(|conn| queries::upsert_semantic_file_mapping(conn, file_id, path))
+    }
 }
 
 #[cfg(test)]
