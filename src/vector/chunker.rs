@@ -1,29 +1,30 @@
 // src/vector/chunker.rs
-// Text chunking for semantic search
+// Semantic sentence-based chunking for RAG
+// Based on best practices: https://zilliz.com/learn/guide-to-chunking-strategies-for-rag
 
 use anyhow::Result;
 
 /// Configuration for text chunking
 #[derive(Debug, Clone)]
 pub struct ChunkConfig {
-    /// Chunk size in tokens (default: 512)
+    /// Target chunk size in words (default: 200, ~250-300 tokens)
     pub chunk_size: usize,
-    
-    /// Overlap between chunks in tokens (default: 128, ~25%)
-    pub overlap: usize,
-    
-    /// Minimum chunk size to keep (default: 50)
+
+    /// Number of sentences to overlap (default: 1)
+    pub overlap_sentences: usize,
+
+    /// Minimum chunk size in words (default: 30)
     pub min_chunk_size: usize,
 }
 
 impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
-            // Smaller chunks = better semantic precision
-            // 128 words ≈ 1 paragraph, ideal for sentence-transformers
-            chunk_size: 128,
-            overlap: 32,   // ~25% overlap
-            min_chunk_size: 20,
+            // 200 words ≈ 250-300 tokens, good for sentence-transformers
+            // Aligns with research: 256-512 tokens optimal for factoid queries
+            chunk_size: 200,
+            overlap_sentences: 1,  // 1 sentence overlap for context continuity
+            min_chunk_size: 30,
         }
     }
 }
@@ -33,18 +34,19 @@ impl Default for ChunkConfig {
 pub struct TextChunk {
     /// Chunk text
     pub text: String,
-    
+
     /// Start position in original text (character offset)
     pub start: usize,
-    
+
     /// End position in original text (character offset)
     pub end: usize,
-    
+
     /// Chunk index (0-based)
     pub index: usize,
 }
 
-/// Text chunker for semantic search
+/// Sentence-based semantic chunker for RAG
+/// Splits at natural sentence boundaries for better semantic coherence
 pub struct Chunker {
     config: ChunkConfig,
 }
@@ -62,7 +64,63 @@ impl Chunker {
         Self { config }
     }
 
-    /// Split text into overlapping chunks
+    /// Split text into sentences
+    fn split_sentences(text: &str) -> Vec<&str> {
+        // Split on sentence endings: . ! ? followed by space or end
+        // Also handle newlines as potential sentence boundaries
+        let mut sentences = Vec::new();
+        let mut start = 0;
+        let chars: Vec<char> = text.chars().collect();
+
+        for (i, &c) in chars.iter().enumerate() {
+            let is_sentence_end = (c == '.' || c == '!' || c == '?')
+                && (i + 1 >= chars.len() || chars[i + 1].is_whitespace());
+
+            // Also split on double newlines (paragraph breaks)
+            let is_paragraph_break = c == '\n'
+                && i + 1 < chars.len()
+                && chars[i + 1] == '\n';
+
+            if is_sentence_end || is_paragraph_break {
+                let end = i + 1;
+                let sentence = text.get(start..end).unwrap_or("").trim();
+                if !sentence.is_empty() {
+                    sentences.push(sentence);
+                }
+                start = end;
+            }
+        }
+
+        // Add remaining text as last sentence
+        if start < text.len() {
+            let remaining = text.get(start..).unwrap_or("").trim();
+            if !remaining.is_empty() {
+                sentences.push(remaining);
+            }
+        }
+
+        // If no sentences found (no punctuation), fall back to splitting by newlines
+        if sentences.is_empty() && !text.trim().is_empty() {
+            sentences = text.lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+
+        // If still empty, treat whole text as one sentence
+        if sentences.is_empty() && !text.trim().is_empty() {
+            sentences.push(text.trim());
+        }
+
+        sentences
+    }
+
+    /// Count words in text
+    fn word_count(text: &str) -> usize {
+        text.split_whitespace().count()
+    }
+
+    /// Split text into semantic chunks based on sentence boundaries
     ///
     /// # Arguments
     /// * `text` - Input text to chunk
@@ -71,72 +129,68 @@ impl Chunker {
     /// Vec of text chunks with metadata
     pub fn chunk(&self, text: &str) -> Result<Vec<TextChunk>> {
         let mut chunks = Vec::new();
+        let sentences = Self::split_sentences(text);
 
-        // Simple word-based chunking (approximation of tokens)
-        let words: Vec<&str> = text.split_whitespace().collect();
-        
-        if words.is_empty() {
+        if sentences.is_empty() {
             return Ok(chunks);
         }
 
         let mut chunk_index = 0;
-        let mut start_word_idx = 0;
+        let mut current_sentences: Vec<&str> = Vec::new();
+        let mut current_word_count = 0;
+        let mut chunk_start_char = 0;
 
-        while start_word_idx < words.len() {
-            // Determine end of chunk
-            let end_word_idx = (start_word_idx + self.config.chunk_size).min(words.len());
-            
-            // Extract chunk words
-            let chunk_words = &words[start_word_idx..end_word_idx];
-            
-            // Skip if too small
-            if chunk_words.len() < self.config.min_chunk_size && start_word_idx > 0 {
-                break;
+        for sentence in &sentences {
+            let sentence_words = Self::word_count(sentence);
+
+            // If adding this sentence would exceed chunk_size, finalize current chunk
+            if current_word_count + sentence_words > self.config.chunk_size
+                && !current_sentences.is_empty()
+            {
+                // Create chunk from accumulated sentences
+                let chunk_text = current_sentences.join(" ");
+                let chunk_end_char = text.find(&chunk_text)
+                    .map(|pos| pos + chunk_text.len())
+                    .unwrap_or(text.len());
+
+                chunks.push(TextChunk {
+                    text: chunk_text,
+                    start: chunk_start_char,
+                    end: chunk_end_char,
+                    index: chunk_index,
+                });
+                chunk_index += 1;
+
+                // Keep last N sentences for overlap
+                let overlap_start = current_sentences.len()
+                    .saturating_sub(self.config.overlap_sentences);
+                current_sentences = current_sentences[overlap_start..].to_vec();
+                current_word_count = current_sentences.iter()
+                    .map(|s| Self::word_count(s))
+                    .sum();
+
+                // Update start position
+                if let Some(first) = current_sentences.first() {
+                    chunk_start_char = text.find(*first).unwrap_or(0);
+                }
             }
 
-            // Join words
-            let chunk_text = chunk_words.join(" ");
-            
-            // Find character positions in original text
-            let start_char = if start_word_idx == 0 {
-                0
-            } else {
-                // Find position of first word in chunk
-                text.find(chunk_words[0]).unwrap_or(0)
-            };
+            // Add sentence to current chunk
+            current_sentences.push(sentence);
+            current_word_count += sentence_words;
+        }
 
-            let end_char = if end_word_idx == words.len() {
-                text.len()
-            } else {
-                // Find position after last word
-                let last_word = chunk_words.last().unwrap();
-                text.rfind(last_word)
-                    .map(|pos| pos + last_word.len())
-                    .unwrap_or(text.len())
-            };
-
+        // Don't forget the last chunk
+        if !current_sentences.is_empty()
+            && current_word_count >= self.config.min_chunk_size
+        {
+            let chunk_text = current_sentences.join(" ");
             chunks.push(TextChunk {
                 text: chunk_text,
-                start: start_char,
-                end: end_char,
+                start: chunk_start_char,
+                end: text.len(),
                 index: chunk_index,
             });
-
-            chunk_index += 1;
-
-            // Move to next chunk with overlap
-            let step = if self.config.overlap >= self.config.chunk_size {
-                1 // At least move forward by 1 token
-            } else {
-                self.config.chunk_size - self.config.overlap
-            };
-
-            start_word_idx += step;
-
-            // Prevent infinite loop
-            if step == 0 {
-                break;
-            }
         }
 
         Ok(chunks)
