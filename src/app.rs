@@ -148,6 +148,17 @@ pub struct AssistMeSource {
     pub chunk_index: usize,
 }
 
+/// Type de requête détecté pour le routage intelligent
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryType {
+    /// Recherche d'un fichier spécifique par nom
+    FileSearch(String),
+    /// Question de suivi (référence explicite ou implicite au contexte)
+    Followup,
+    /// Nouvelle recherche indépendante
+    NewSearch,
+}
+
 // Mode d'affichage dans Assist Me
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssistMeViewMode {
@@ -251,6 +262,9 @@ pub struct XFinderApp {
     pub assist_me_view_mode: AssistMeViewMode,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
+    // Dernières sources pour questions de suivi
+    last_context_docs: Vec<(String, String, f32)>,
+    last_sources: Vec<AssistMeSource>,
     // Groq LLM client for RAG responses
     groq_client: Option<GroqClient>,
     // System integration
@@ -371,6 +385,9 @@ impl Default for XFinderApp {
             assist_me_view_mode: AssistMeViewMode::default(),
             chat_messages: Vec::new(),
             chat_input: String::new(),
+            // Dernières sources pour questions de suivi
+            last_context_docs: Vec::new(),
+            last_sources: Vec::new(),
             // Groq LLM client (loaded from config/groq.toml)
             groq_client: GroqConfig::load()
                 .map(|config| GroqClient::from_config(&config))
@@ -1400,6 +1417,125 @@ impl XFinderApp {
         });
     }
 
+    /// Analyse intelligente de la requête pour déterminer la stratégie
+    fn analyze_query(query: &str, last_sources: &[AssistMeSource], has_context: bool) -> QueryType {
+        let query_lower = query.to_lowercase();
+        let word_count = query.split_whitespace().count();
+
+        // 1. DÉTECTION DE FICHIER SPÉCIFIQUE
+        // Patterns : "resume moi PB_23_24.pdf", "c'est quoi le fichier X", "parle moi de X.docx"
+        let file_extensions = [".pdf", ".docx", ".doc", ".xlsx", ".pptx", ".txt", ".md"];
+
+        // Chercher si la query mentionne un fichier connu dans les sources précédentes
+        for source in last_sources {
+            let filename_lower = source.filename.to_lowercase();
+            let filename_no_ext = filename_lower
+                .rsplit('.')
+                .last()
+                .unwrap_or(&filename_lower);
+
+            // Match partiel du nom de fichier (sans extension)
+            let base_name: String = source.filename
+                .chars()
+                .take_while(|c| *c != '.')
+                .collect::<String>()
+                .to_lowercase();
+
+            // Vérifier si la query mentionne ce fichier
+            if query_lower.contains(&filename_lower)
+                || query_lower.contains(&base_name)
+                || (base_name.len() > 5 && query_lower.contains(&base_name[..base_name.len().min(15)])) {
+                println!("📎 Fichier détecté dans query: {}", source.filename);
+                return QueryType::FileSearch(source.file_path.clone());
+            }
+        }
+
+        // Chercher si la query contient une extension de fichier
+        for ext in &file_extensions {
+            if query_lower.contains(ext) {
+                // Extraire le nom du fichier mentionné
+                if let Some(start) = query_lower.find(|c: char| c.is_alphanumeric() || c == '_') {
+                    let potential_name: String = query_lower[start..]
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
+                        .collect();
+                    if potential_name.contains(ext) {
+                        println!("📎 Extension fichier détectée: {}", potential_name);
+                        return QueryType::FileSearch(potential_name);
+                    }
+                }
+            }
+        }
+
+        // 2. DÉTECTION DE QUESTION DE SUIVI
+        if has_context {
+            // Références explicites
+            let has_explicit_ref =
+                query_lower.contains("le manuel")
+                || query_lower.contains("ce manuel")
+                || query_lower.contains("ce document")
+                || query_lower.contains("cette source")
+                || query_lower.contains("le document")
+                || query_lower.contains("les documents")
+                || query_lower.contains("celui-ci")
+                || query_lower.contains("celle-ci")
+                || query_lower.contains("précédemment")
+                || query_lower.contains("mentionné")
+                || query_lower.contains("tu as dit")
+                || query_lower.contains("en savoir plus")
+                || query_lower.contains("plus de détails");
+
+            // Références implicites (question courte qui continue la discussion)
+            let has_implicit_ref =
+                (query_lower.starts_with("du coup")
+                || query_lower.starts_with("et ")
+                || query_lower.starts_with("donc ")
+                || query_lower.starts_with("alors ")
+                || query_lower.starts_with("c'est ")
+                || query_lower.starts_with("mais ")
+                || query_lower.starts_with("ok ")
+                || query_lower.starts_with("d'accord")
+                || query_lower.starts_with("comment ")
+                || query_lower.starts_with("pourquoi ")
+                || query_lower.starts_with("quand ")
+                || query_lower.starts_with("qui ")
+                || query_lower.starts_with("où ")
+                || query_lower.contains("ça veut dire")
+                || query_lower.contains("qu'est-ce que ça")
+                || query_lower.contains("c'est-à-dire"))
+                && word_count <= 15;
+
+            if has_explicit_ref || has_implicit_ref {
+                println!("🔄 Question de suivi détectée (explicit={}, implicit={})", has_explicit_ref, has_implicit_ref);
+                return QueryType::Followup;
+            }
+        }
+
+        // 3. NOUVELLE RECHERCHE
+        QueryType::NewSearch
+    }
+
+    /// Cherche un fichier spécifique par son nom dans l'index
+    fn search_file_by_name(&self, filename_pattern: &str) -> Vec<AssistMeSource> {
+        // D'abord chercher dans les sources précédentes
+        let matching: Vec<AssistMeSource> = self.last_sources.iter()
+            .filter(|s| {
+                let name_lower = s.filename.to_lowercase();
+                let pattern_lower = filename_pattern.to_lowercase();
+                name_lower.contains(&pattern_lower) || pattern_lower.contains(&name_lower)
+            })
+            .cloned()
+            .collect();
+
+        if !matching.is_empty() {
+            println!("📁 Fichier trouvé dans sources précédentes: {} match(es)", matching.len());
+            return matching;
+        }
+
+        // TODO: Chercher dans la DB si pas trouvé dans les sources précédentes
+        Vec::new()
+    }
+
     /// Charge le contenu des top N fichiers sources avec allocation dynamique
     /// Les sources plus pertinentes reçoivent plus de contexte
     /// Retourne: Vec<(filename, content, score)>
@@ -1482,29 +1618,101 @@ impl XFinderApp {
                 self.search_results_rx = None; // Fermer le channel
 
                 if self.assist_me_results.is_empty() {
-                    self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
+                    // Si aucun résultat trouvé, essayer de réutiliser les sources précédentes
+                    // (l'utilisateur pose probablement une question de suivi implicite)
+                    if self.assist_me_view_mode == AssistMeViewMode::Chat && !self.last_context_docs.is_empty() {
+                        println!("🔄 Aucun résultat - réutilisation des sources précédentes (suivi implicite)");
+                        self.assist_me_error = Some("ℹ️ Utilisation du contexte précédent".to_string());
 
-                    // En mode Chat, ajouter un message d'erreur
-                    if self.assist_me_view_mode == AssistMeViewMode::Chat {
+                        let context_docs = self.last_context_docs.clone();
+                        let display_sources = self.last_sources.clone();
+
+                        let response_text = if let Some(ref groq) = self.groq_client {
+                            let history: Vec<(String, String)> = self.chat_messages.iter()
+                                .map(|msg| {
+                                    let role = match msg.role {
+                                        ChatRole::User => "user".to_string(),
+                                        ChatRole::Assistant => "assistant".to_string(),
+                                    };
+                                    (role, msg.content.clone())
+                                })
+                                .collect();
+
+                            match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
+                                Ok(response) => response,
+                                Err(e) => format!("Erreur LLM: {}. Consultez les sources précédentes.", e),
+                            }
+                        } else {
+                            "Je n'ai pas trouvé de nouveaux documents mais vous pouvez consulter les sources précédentes.".to_string()
+                        };
+
                         let assistant_msg = ChatMessage {
                             role: ChatRole::Assistant,
-                            content: "Je n'ai pas trouvé de documents pertinents pour votre question. Essayez de reformuler ou d'utiliser d'autres mots-clés.".to_string(),
-                            sources: Vec::new(),
+                            content: response_text,
+                            sources: display_sources,
                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
                         };
                         self.chat_messages.push(assistant_msg);
+                    } else {
+                        self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
+
+                        // Pas de contexte précédent
+                        if self.assist_me_view_mode == AssistMeViewMode::Chat {
+                            let assistant_msg = ChatMessage {
+                                role: ChatRole::Assistant,
+                                content: "Je n'ai pas trouvé de documents pertinents pour votre question. Essayez de reformuler ou d'utiliser d'autres mots-clés.".to_string(),
+                                sources: Vec::new(),
+                                timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                            };
+                            self.chat_messages.push(assistant_msg);
+                        }
                     }
                 } else {
                     self.assist_me_error = Some(format!("✅ {} sources trouvées", self.assist_me_results.len()));
 
                     // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
-                        let response_text = if let Some(ref groq) = self.groq_client {
-                            // Charger les documents avec allocation dynamique selon pertinence
-                            // Limite: Groq free tier = 6000 tokens max
-                            // Budget réduit à ~1800 mots pour laisser place à l'historique
-                            let context_docs = Self::load_full_documents(&sources, 3, 1800);
+                        // Analyser le type de requête avec la nouvelle logique intelligente
+                        let query_type = Self::analyze_query(
+                            &self.assist_me_query,
+                            &self.last_sources,
+                            !self.last_context_docs.is_empty()
+                        );
 
+                        println!("🧠 Type de requête détecté: {:?}", query_type);
+
+                        // Choisir les sources selon le type de requête
+                        let (context_docs, display_sources) = match query_type {
+                            QueryType::FileSearch(ref file_pattern) => {
+                                // Chercher le fichier spécifique dans les sources précédentes
+                                let file_sources = self.search_file_by_name(file_pattern);
+                                if !file_sources.is_empty() {
+                                    let docs = Self::load_full_documents(&file_sources, 1, 2000);
+                                    (docs, file_sources)
+                                } else {
+                                    // Fichier non trouvé - utiliser les nouvelles sources
+                                    let new_docs = Self::load_full_documents(&sources, 3, 1800);
+                                    self.last_context_docs = new_docs.clone();
+                                    self.last_sources = sources.clone();
+                                    (new_docs, sources.clone())
+                                }
+                            },
+                            QueryType::Followup => {
+                                // Question de suivi - réutiliser le contexte précédent
+                                println!("🔄 Réutilisation du contexte précédent");
+                                (self.last_context_docs.clone(), self.last_sources.clone())
+                            },
+                            QueryType::NewSearch => {
+                                // Nouvelle recherche - charger les nouveaux documents
+                                let new_docs = Self::load_full_documents(&sources, 3, 1800);
+                                // Sauvegarder pour les prochaines questions de suivi
+                                self.last_context_docs = new_docs.clone();
+                                self.last_sources = sources.clone();
+                                (new_docs, sources.clone())
+                            }
+                        };
+
+                        let response_text = if let Some(ref groq) = self.groq_client {
                             // Construire l'historique de conversation (user/assistant pairs)
                             let history: Vec<(String, String)> = self.chat_messages.iter()
                                 .map(|msg| {
@@ -1520,27 +1728,66 @@ impl XFinderApp {
                             match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
                                 Ok(response) => response,
                                 Err(e) => {
-                                    eprintln!("⚠️ Erreur Groq: {}", e);
-                                    // Générer un résumé basique des sources trouvées
-                                    let mut fallback = format!(
-                                        "J'ai trouvé {} document(s) qui pourraient répondre à votre question:\n\n",
-                                        context_docs.len()
-                                    );
-                                    for (i, (filename, _, score)) in context_docs.iter().enumerate() {
-                                        fallback.push_str(&format!("• **{}** (pertinence: {:.0}%)\n", filename, score * 100.0));
+                                    let error_str = e.to_string();
+                                    eprintln!("⚠️ Erreur Groq: {}", error_str);
+
+                                    // Générer un message d'erreur contextuel
+                                    if error_str.contains("403") || error_str.contains("Access denied") {
+                                        format!(
+                                            "⚠️ **Connexion à Groq bloquée** (erreur 403)\n\n\
+                                            Vérifiez votre connexion réseau:\n\
+                                            • Désactivez votre VPN/proxy si actif\n\
+                                            • Vérifiez que api.groq.com est accessible\n\
+                                            • Vérifiez votre clé API dans config/groq.toml\n\n\
+                                            **Sources trouvées:**\n{}",
+                                            context_docs.iter()
+                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        )
+                                    } else if error_str.contains("413") || error_str.contains("Payload") {
+                                        format!(
+                                            "⚠️ **Requête trop longue** pour Groq\n\n\
+                                            **Sources trouvées:**\n{}",
+                                            context_docs.iter()
+                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        )
+                                    } else if error_str.contains("429") || error_str.contains("Rate limit") || error_str.contains("Too Many") {
+                                        format!(
+                                            "⚠️ **Limite de requêtes atteinte** (erreur 429)\n\n\
+                                            Groq limite les requêtes sur le tier gratuit.\n\
+                                            Attendez quelques secondes et réessayez.\n\n\
+                                            **Sources trouvées:**\n{}\n\n\
+                                            _Consultez les sources ci-dessus en attendant._",
+                                            context_docs.iter()
+                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        )
+                                    } else {
+                                        // Fallback générique
+                                        let mut fallback = format!(
+                                            "J'ai trouvé {} document(s) qui pourraient répondre à votre question:\n\n",
+                                            context_docs.len()
+                                        );
+                                        for (filename, _, score) in context_docs.iter() {
+                                            fallback.push_str(&format!("• **{}** (pertinence: {:.0}%)\n", filename, score * 100.0));
+                                        }
+                                        fallback.push_str("\n_Consultez les sources ci-dessous pour plus de détails._");
+                                        fallback
                                     }
-                                    fallback.push_str("\n_Consultez les sources ci-dessous pour plus de détails._");
-                                    fallback
                                 }
                             }
                         } else {
-                            format!("J'ai trouvé {} document(s) qui pourraient répondre à votre question.", sources.len())
+                            format!("J'ai trouvé {} document(s) qui pourraient répondre à votre question.", display_sources.len())
                         };
 
                         let assistant_msg = ChatMessage {
                             role: ChatRole::Assistant,
                             content: response_text,
-                            sources: sources,
+                            sources: display_sources,
                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
                         };
                         self.chat_messages.push(assistant_msg);
