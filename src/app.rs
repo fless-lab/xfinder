@@ -1400,41 +1400,57 @@ impl XFinderApp {
         });
     }
 
-    /// Charge le contenu complet des top N fichiers sources
-    /// Retourne: Vec<(filename, full_content, score)>
+    /// Charge le contenu des top N fichiers sources avec allocation dynamique
+    /// Les sources plus pertinentes reçoivent plus de contexte
+    /// Retourne: Vec<(filename, content, score)>
     fn load_full_documents(
         sources: &[AssistMeSource],
         max_docs: usize,
-        max_words_per_doc: usize,
+        total_words_budget: usize,
     ) -> Vec<(String, String, f32)> {
         use crate::extractors::extract_text_from_file;
         use std::collections::HashSet;
 
-        let mut result = Vec::new();
+        // 1. Dédupliquer les sources par fichier (garder le meilleur score)
+        let mut unique_sources: Vec<&AssistMeSource> = Vec::new();
         let mut seen_files: HashSet<String> = HashSet::new();
 
         for source in sources {
-            // Skip si on a déjà ce fichier
-            if seen_files.contains(&source.file_path) {
-                continue;
+            if !seen_files.contains(&source.file_path) {
+                seen_files.insert(source.file_path.clone());
+                unique_sources.push(source);
+                if unique_sources.len() >= max_docs {
+                    break;
+                }
             }
+        }
 
-            // Stop si on a assez de docs
-            if result.len() >= max_docs {
-                break;
-            }
+        // 2. Calculer l'allocation de mots basée sur le score (pondération)
+        let total_score: f32 = unique_sources.iter().map(|s| s.score).sum();
+        let allocations: Vec<usize> = if total_score > 0.0 {
+            unique_sources.iter()
+                .map(|s| ((s.score / total_score) * total_words_budget as f32) as usize)
+                .map(|w| w.max(200).min(total_words_budget)) // Min 200, max budget
+                .collect()
+        } else {
+            vec![total_words_budget / unique_sources.len().max(1); unique_sources.len()]
+        };
 
-            // Charger le contenu complet du fichier
+        println!("📊 Context allocation: {} docs, {} total words", unique_sources.len(), total_words_budget);
+
+        // 3. Charger le contenu avec allocation dynamique
+        let mut result = Vec::new();
+
+        for (source, max_words) in unique_sources.iter().zip(allocations.iter()) {
             match extract_text_from_file(&source.file_path) {
                 Ok(content) => {
-                    // Compter les mots
                     let word_count = content.split_whitespace().count();
+                    let words_to_take = (*max_words).min(word_count);
 
-                    // Tronquer si trop long (par mots)
-                    let final_content = if word_count > max_words_per_doc {
+                    let final_content = if word_count > *max_words {
                         let truncated: String = content
                             .split_whitespace()
-                            .take(max_words_per_doc)
+                            .take(*max_words)
                             .collect::<Vec<_>>()
                             .join(" ");
                         format!("{}\n[... document tronqué ...]", truncated)
@@ -1442,16 +1458,14 @@ impl XFinderApp {
                         content
                     };
 
-                    println!("📄 Loaded full doc: {} ({} words)", source.filename, word_count.min(max_words_per_doc));
+                    println!("📄 {} → {}/{} words (score: {:.0}%)",
+                        source.filename, words_to_take, word_count, source.score * 100.0);
 
                     result.push((source.filename.clone(), final_content, source.score));
-                    seen_files.insert(source.file_path.clone());
                 }
                 Err(e) => {
-                    // Fallback: utiliser l'excerpt du chunk
                     eprintln!("⚠️ Could not load {}: {}", source.filename, e);
                     result.push((source.filename.clone(), source.excerpt.clone(), source.score));
-                    seen_files.insert(source.file_path.clone());
                 }
             }
         }
@@ -1486,15 +1500,26 @@ impl XFinderApp {
                     // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
                         let response_text = if let Some(ref groq) = self.groq_client {
-                            // OPTION B: Charger les documents COMPLETS des top sources
-                            let context_docs = Self::load_full_documents(&sources, 3, 8000);
+                            // Charger les documents avec allocation dynamique selon pertinence
+                            // Limite: Groq free tier = 6000 tokens max
+                            // Budget total: ~2400 mots ≈ 3200 tokens (laisse ~2800 pour prompt+réponse)
+                            let context_docs = Self::load_full_documents(&sources, 5, 2400);
 
-                            // Appeler Groq avec le contexte complet
+                            // Appeler Groq avec le contexte
                             match groq.generate_rag_response(&self.assist_me_query, &context_docs) {
                                 Ok(response) => response,
                                 Err(e) => {
                                     eprintln!("⚠️ Erreur Groq: {}", e);
-                                    format!("J'ai trouvé {} document(s) pertinent(s), mais je n'ai pas pu générer une réponse détaillée.", sources.len())
+                                    // Générer un résumé basique des sources trouvées
+                                    let mut fallback = format!(
+                                        "J'ai trouvé {} document(s) qui pourraient répondre à votre question:\n\n",
+                                        context_docs.len()
+                                    );
+                                    for (i, (filename, _, score)) in context_docs.iter().enumerate() {
+                                        fallback.push_str(&format!("• **{}** (pertinence: {:.0}%)\n", filename, score * 100.0));
+                                    }
+                                    fallback.push_str("\n_Consultez les sources ci-dessous pour plus de détails._");
+                                    fallback
                                 }
                             }
                         } else {

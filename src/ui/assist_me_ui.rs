@@ -126,63 +126,104 @@ fn render_chat_welcome(ui: &mut egui::Ui, app: &mut XFinderApp) {
 
 fn render_chat_message(ui: &mut egui::Ui, message: &ChatMessage) {
     let is_user = message.role == ChatRole::User;
-    let max_width = 600.0; // Largeur max fixe pour les messages
+    // Limiter la largeur en fonction de l'écran disponible
+    let available = ui.available_width();
+    let max_width = (available * 0.75).min(700.0).max(300.0);
 
-    // Conteneur avec marge
-    ui.horizontal(|ui| {
-        // Espacement pour aligner à droite (user) ou à gauche (assistant)
-        if is_user {
-            ui.add_space(ui.available_width().max(max_width + 50.0) - max_width - 20.0);
+    // Conteneur vertical pour éviter les débordements horizontaux
+    ui.vertical(|ui| {
+        // Alignement : droite pour user, gauche pour assistant
+        let layout = if is_user {
+            egui::Layout::right_to_left(egui::Align::TOP)
         } else {
-            ui.add_space(20.0);
-        }
+            egui::Layout::left_to_right(egui::Align::TOP)
+        };
 
-        egui::Frame::none()
-            .fill(if is_user {
-                egui::Color32::from_rgb(0, 122, 255) // Bleu pour user
-            } else {
-                egui::Color32::from_rgb(50, 50, 55) // Gris foncé pour assistant
-            })
-            .inner_margin(egui::Margin::same(14.0))
-            .rounding(egui::Rounding::same(12.0))
-            .show(ui, |ui| {
-                ui.set_max_width(max_width);
+        ui.with_layout(layout, |ui| {
+            if !is_user {
+                ui.add_space(10.0);
+            }
 
-                // Contenu du message
-                ui.label(
-                    egui::RichText::new(&message.content)
-                        .color(if is_user { egui::Color32::WHITE } else { egui::Color32::from_rgb(230, 230, 230) })
-                );
+            egui::Frame::none()
+                .fill(if is_user {
+                    egui::Color32::from_rgb(0, 122, 255) // Bleu pour user
+                } else {
+                    egui::Color32::from_rgb(50, 50, 55) // Gris foncé pour assistant
+                })
+                .inner_margin(egui::Margin::same(14.0))
+                .rounding(egui::Rounding::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_width);
 
-                // Sources (si assistant et sources disponibles)
-                if !is_user && !message.sources.is_empty() {
-                    ui.add_space(12.0);
-
-                    // Collapsible sources section
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("📎 {} source(s)", message.sources.len()))
-                            .small()
-                            .color(egui::Color32::from_rgb(150, 150, 150))
-                    )
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for (idx, source) in message.sources.iter().enumerate() {
-                            render_source_item(ui, idx + 1, source);
-                        }
-                    });
-                }
-
-                // Timestamp en bas à droite
-                ui.add_space(5.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    ui.label(
-                        egui::RichText::new(&message.timestamp)
-                            .small()
-                            .color(egui::Color32::from_rgb(100, 100, 100))
+                    // Contenu du message avec wrapping explicite
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&message.content)
+                                .color(if is_user { egui::Color32::WHITE } else { egui::Color32::from_rgb(230, 230, 230) })
+                        ).wrap(true)
                     );
+
+                    // Sources (si assistant et sources disponibles)
+                    if !is_user && !message.sources.is_empty() {
+                        ui.add_space(12.0);
+
+                        // Dédupliquer les sources par fichier (garder le meilleur score)
+                        let unique_sources = deduplicate_sources(&message.sources);
+
+                        // Collapsible sources section
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(format!("📎 {} source(s)", unique_sources.len()))
+                                .small()
+                                .color(egui::Color32::from_rgb(150, 150, 150))
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (idx, source) in unique_sources.iter().enumerate() {
+                                render_source_item(ui, idx + 1, source);
+                            }
+                        });
+                    }
+
+                    // Timestamp en bas à droite
+                    ui.add_space(5.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        ui.label(
+                            egui::RichText::new(&message.timestamp)
+                                .small()
+                                .color(egui::Color32::from_rgb(100, 100, 100))
+                        );
+                    });
                 });
-            });
+
+            if is_user {
+                ui.add_space(10.0);
+            }
+        });
     });
+}
+
+/// Déduplique les sources par fichier (garde le meilleur score par fichier)
+fn deduplicate_sources(sources: &[crate::app::AssistMeSource]) -> Vec<crate::app::AssistMeSource> {
+    use std::collections::HashMap;
+
+    let mut best_by_file: HashMap<String, crate::app::AssistMeSource> = HashMap::new();
+
+    for source in sources {
+        let key = source.file_path.clone();
+        if let Some(existing) = best_by_file.get(&key) {
+            // Garder celui avec le meilleur score
+            if source.score > existing.score {
+                best_by_file.insert(key, source.clone());
+            }
+        } else {
+            best_by_file.insert(key, source.clone());
+        }
+    }
+
+    // Convertir en Vec et trier par score décroissant
+    let mut result: Vec<_> = best_by_file.into_values().collect();
+    result.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    result
 }
 
 /// Affiche une source avec menu contextuel
@@ -195,14 +236,15 @@ fn render_source_item(ui: &mut egui::Ui, index: usize, source: &crate::app::Assi
                 .color(egui::Color32::from_rgb(100, 180, 255))
         );
 
-        // Nom du fichier (cliquable avec menu contextuel)
+        // Nom du fichier (cliquable avec curseur main)
         let response = ui.add(
-            egui::Label::new(
+            egui::Button::new(
                 egui::RichText::new(&source.filename)
                     .small()
                     .color(egui::Color32::from_rgb(100, 180, 255))
                     .underline()
-            ).sense(egui::Sense::click())
+            )
+            .frame(false) // Pas de bordure de bouton
         );
 
         // Score
@@ -258,8 +300,8 @@ fn render_source_item(ui: &mut egui::Ui, index: usize, source: &crate::app::Assi
             }
         });
 
-        // Double-clic pour ouvrir directement
-        if response.double_clicked() {
+        // Clic simple pour ouvrir directement
+        if response.clicked() {
             let _ = opener::open(&source.file_path);
         }
     });

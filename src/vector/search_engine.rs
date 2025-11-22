@@ -82,15 +82,29 @@ impl VectorSearchEngine {
         }
         let dim = model_dim;
 
-        // Create HNSW index (persistence temporarily disabled, always create new)
-        // TODO: Fix persistence to reload saved index
-        let mut index = if index_path.as_ref().exists() {
-            println!("⚠️  HNSW index file exists but loading disabled, creating new index");
-            println!("   This means index will be rebuilt from scratch (takes time)");
-            VectorIndex::new(dim, 16, 200)
-                .context("Failed to create HNSW index")?
+        // Try to load existing HNSW index, or create new one
+        let index_path_ref = index_path.as_ref();
+        let graph_file = index_path_ref.parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join(format!("{}.hnsw.graph",
+                index_path_ref.file_stem().and_then(|s| s.to_str()).unwrap_or("hnsw_index")));
+
+        let mut index = if graph_file.exists() {
+            // Try to load existing index
+            match VectorIndex::load(index_path_ref, dim) {
+                Ok(loaded_index) => {
+                    println!("✅ Loaded existing HNSW index ({} vectors)", loaded_index.len());
+                    loaded_index
+                }
+                Err(e) => {
+                    println!("⚠️  Failed to load HNSW index: {}", e);
+                    println!("   Creating new index instead...");
+                    VectorIndex::new(dim, 16, 200)
+                        .context("Failed to create HNSW index")?
+                }
+            }
         } else {
-            println!("🆕 Creating new HNSW index");
+            println!("🆕 Creating new HNSW index (no existing index found)");
             VectorIndex::new(dim, 16, 200)
                 .context("Failed to create HNSW index")?
         };

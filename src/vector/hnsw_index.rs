@@ -4,6 +4,7 @@
 use anyhow::Result;
 use hnsw_rs::hnsw::*;
 use hnsw_rs::prelude::*;
+use hnsw_rs::hnswio::HnswIo;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -141,13 +142,45 @@ impl VectorIndex {
     /// Load index from disk
     ///
     /// # Arguments
-    /// * `path` - Path to load index from
-    /// * `dim` - Embedding dimension
-    ///
-    /// NOTE: Currently disabled due to lifetime issues with hnsw_rs 0.3 API.
-    /// Index will be rebuilt on each startup. TODO: Fix persistence later.
-    pub fn load<P: AsRef<Path>>(_path: P, _dim: usize) -> Result<Self> {
-        anyhow::bail!("HNSW persistence temporarily disabled - index will be rebuilt")
+    /// * `path` - Path to load index from (e.g., "index.bin")
+    /// * `dim` - Expected embedding dimension
+    pub fn load<P: AsRef<Path>>(path: P, dim: usize) -> Result<Self> {
+        let path_ref = path.as_ref();
+        let dir = path_ref.parent().unwrap_or(Path::new("."));
+        let filename = path_ref.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hnsw_index");
+
+        // Check if files exist
+        let graph_file = dir.join(format!("{}.hnsw.graph", filename));
+        let data_file = dir.join(format!("{}.hnsw.data", filename));
+
+        if !graph_file.exists() || !data_file.exists() {
+            anyhow::bail!("HNSW index files not found: {:?} or {:?}", graph_file, data_file);
+        }
+
+        println!("📂 Loading HNSW index from {:?}", dir);
+
+        // Load the HNSW index using HnswIo
+        // Note: We leak HnswIo because the loaded Hnsw holds references to it
+        // This is acceptable since the index lives for the lifetime of the app
+        let hnsw_io = Box::leak(Box::new(HnswIo::new(dir, filename)));
+
+        match hnsw_io.load_hnsw::<f32, DistL2>() {
+            Ok(hnsw) => {
+                let loaded_nb = hnsw.get_nb_point();
+                println!("✅ Loaded HNSW index with {} vectors", loaded_nb);
+
+                Ok(Self {
+                    hnsw,
+                    database: None,
+                    dim,
+                })
+            }
+            Err(e) => {
+                anyhow::bail!("Failed to load HNSW index: {:?}", e)
+            }
+        }
     }
 
     /// Get embedding dimension
