@@ -7,3 +7,4 @@ pub mod search;
 pub mod database;
 pub mod hash;
 pub mod vector;
+pub mod llm;

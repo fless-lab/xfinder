@@ -2,7 +2,7 @@
 // Panneau latéral avec statut de l'index
 
 use eframe::egui;
-use crate::app::{XFinderApp, AppMode};
+use crate::app::{XFinderApp, AppMode, AssistMeViewMode};
 
 pub fn render_side_panel(ctx: &egui::Context, app: &mut XFinderApp) {
     egui::SidePanel::left("side_panel")
@@ -298,6 +298,14 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
     ui.heading("Assist Me 🤖");
     ui.add_space(10.0);
 
+    // Toggle Chat / Geek mode
+    ui.horizontal(|ui| {
+        ui.label("Mode:");
+        ui.selectable_value(&mut app.assist_me_view_mode, AssistMeViewMode::Chat, "💬 Chat");
+        ui.selectable_value(&mut app.assist_me_view_mode, AssistMeViewMode::Geek, "🔧 Geek");
+    });
+
+    ui.add_space(5.0);
     ui.separator();
 
     // Statut sémantique
@@ -365,6 +373,19 @@ fn render_assist_me_sidebar(ui: &mut egui::Ui, app: &mut XFinderApp) {
                 egui::Color32::from_rgb(255, 165, 0),
                 "⚠️ Watchdog désactivé - activer pour auto-index"
             );
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+
+        // Fuzzy matching (typo tolerance)
+        ui.label("Options de recherche:");
+        ui.checkbox(&mut app.assist_me_fuzzy_enabled, "🔤 Tolérance aux fautes")
+            .on_hover_text("Active la correction automatique des fautes de frappe (Levenshtein distance ≤ 1)");
+
+        if app.assist_me_fuzzy_enabled {
+            ui.small("Ex: \"big dta\" → trouve \"big data\"");
         }
     }
 

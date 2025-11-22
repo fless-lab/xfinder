@@ -2,13 +2,196 @@
 // Interface du mode Assist Me (recherche sémantique IA)
 
 use eframe::egui;
-use crate::app::XFinderApp;
+use crate::app::{XFinderApp, AssistMeViewMode, ChatMessage, ChatRole};
 
 pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
+    // Router selon le mode d'affichage
+    match app.assist_me_view_mode {
+        AssistMeViewMode::Chat => render_chat_mode(ctx, app),
+        AssistMeViewMode::Geek => render_geek_mode(ctx, app),
+    }
+}
+
+// ============================================================================
+// MODE CHAT (Conversationnel avec LLM)
+// ============================================================================
+
+fn render_chat_mode(ctx: &egui::Context, app: &mut XFinderApp) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        // Zone des messages (scrollable)
+        let available_height = ui.available_height() - 80.0; // Réserver espace pour l'input
+
+        egui::ScrollArea::vertical()
+            .max_height(available_height)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add_space(20.0);
+
+                if app.chat_messages.is_empty() {
+                    // État vide : message de bienvenue
+                    render_chat_welcome(ui, app);
+                } else {
+                    // Afficher les messages
+                    for message in &app.chat_messages {
+                        render_chat_message(ui, message);
+                        ui.add_space(15.0);
+                    }
+                }
+
+                // Indicateur de chargement
+                if app.assist_me_loading {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.spinner();
+                        ui.label("🔍 Recherche en cours...");
+                    });
+                }
+
+                ui.add_space(20.0);
+            });
+
+        ui.separator();
+
+        // Zone d'input en bas (style chat)
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+
+            let response = ui.add_sized(
+                [ui.available_width() - 100.0, 40.0],
+                egui::TextEdit::singleline(&mut app.chat_input)
+                    .hint_text("💬 Posez votre question...")
+                    .font(egui::FontId::proportional(15.0))
+            );
+
+            let send_clicked = ui.button("📤 Envoyer").clicked();
+            let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if (send_clicked || enter_pressed) && !app.chat_input.trim().is_empty() {
+                // Ajouter le message utilisateur
+                let user_msg = ChatMessage {
+                    role: ChatRole::User,
+                    content: app.chat_input.clone(),
+                    sources: Vec::new(),
+                    timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                };
+                app.chat_messages.push(user_msg);
+
+                // Lancer la recherche
+                app.assist_me_query = app.chat_input.clone();
+                app.perform_vector_search();
+
+                // Clear input
+                app.chat_input.clear();
+            }
+        });
+        ui.add_space(10.0);
+    });
+}
+
+fn render_chat_welcome(ui: &mut egui::Ui, app: &mut XFinderApp) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(60.0);
+        ui.heading("🤖 Bienvenue dans Assist Me");
+        ui.add_space(10.0);
+        ui.label("Je peux vous aider à trouver des informations dans vos documents.");
+        ui.add_space(30.0);
+
+        ui.label("💡 Essayez par exemple :");
+        ui.add_space(15.0);
+
+        let suggestions = vec![
+            "Qu'est-ce que le Big Data ?",
+            "Trouve mes factures récentes",
+            "Résumé du projet X",
+        ];
+
+        for suggestion in suggestions {
+            if ui.button(format!("  {}  ", suggestion)).clicked() {
+                app.chat_input = suggestion.to_string();
+            }
+            ui.add_space(5.0);
+        }
+
+        // Info indexation si nécessaire
+        if !app.is_vector_initialized() {
+            ui.add_space(30.0);
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 165, 0),
+                "⚠️ Veuillez d'abord initialiser et indexer vos documents dans la barre latérale"
+            );
+        }
+    });
+}
+
+fn render_chat_message(ui: &mut egui::Ui, message: &ChatMessage) {
+    let is_user = message.role == ChatRole::User;
+
+    ui.horizontal(|ui| {
+        if is_user {
+            ui.add_space(ui.available_width() * 0.2); // Aligner à droite
+        }
+
+        egui::Frame::none()
+            .fill(if is_user {
+                egui::Color32::from_rgb(0, 122, 255) // Bleu pour user
+            } else {
+                ui.visuals().faint_bg_color // Gris pour assistant
+            })
+            .inner_margin(egui::Margin::same(12.0))
+            .rounding(egui::Rounding::same(12.0))
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width() * 0.8);
+
+                // Contenu du message
+                ui.label(
+                    egui::RichText::new(&message.content)
+                        .color(if is_user { egui::Color32::WHITE } else { ui.visuals().text_color() })
+                );
+
+                // Sources (si assistant et sources disponibles)
+                if !is_user && !message.sources.is_empty() {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(5.0);
+                    ui.label(egui::RichText::new("📎 Sources:").small().strong());
+
+                    for (idx, source) in message.sources.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("[{}]", idx + 1)).small());
+                            if ui.link(egui::RichText::new(&source.filename).small()).clicked() {
+                                let _ = opener::open(&source.file_path);
+                            }
+                            ui.label(egui::RichText::new(format!("({:.0}%)", source.score * 100.0)).small().weak());
+                        });
+                    }
+                }
+
+                // Timestamp
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.label(
+                        egui::RichText::new(&message.timestamp)
+                            .small()
+                            .weak()
+                    );
+                });
+            });
+
+        if !is_user {
+            ui.add_space(ui.available_width() * 0.2); // Aligner à gauche
+        }
+    });
+}
+
+// ============================================================================
+// MODE GEEK (Affichage technique avec scores)
+// ============================================================================
+
+fn render_geek_mode(ctx: &egui::Context, app: &mut XFinderApp) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            ui.heading("🤖 Assist Me - Recherche Intelligente");
+            ui.heading("🔧 Geek Mode - Chunks & Scores");
             ui.add_space(20.0);
 
             // Input question
@@ -51,7 +234,6 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
 
         // Affichage des résultats ou suggestions
         if app.assist_me_loading {
-            // État de chargement
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 ui.spinner();
@@ -59,7 +241,6 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
                 ui.label("Analyse des documents et calcul de pertinence...");
             });
         } else if !app.assist_me_results.is_empty() {
-            // Afficher les résultats
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(10.0);
                 ui.label(format!("📚 {} sources pertinentes trouvées", app.assist_me_results.len()));
@@ -71,10 +252,8 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
                 }
             });
         } else if app.assist_me_query.is_empty() {
-            // État vide : afficher suggestions
             render_suggestions(ui, app);
         } else {
-            // Aucun résultat
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 ui.label("❌ Aucune source trouvée pour cette question");

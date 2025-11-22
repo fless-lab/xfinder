@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use strsim::levenshtein;
 
 use crate::database::Database;
 use crate::vector::{VectorIndex, EmbeddingGenerator, Chunker, ChunkConfig};
@@ -170,11 +171,14 @@ impl VectorSearchEngine {
     /// # Arguments
     /// * `query` - Natural language query
     /// * `top_k` - Number of results to return
+    /// * `ef_search` - HNSW ef parameter for search
+    /// * `min_score` - Minimum hybrid score threshold
+    /// * `fuzzy_enabled` - Enable typo tolerance (Levenshtein distance ≤ 1)
     ///
     /// # Returns
     /// Vec of search results sorted by hybrid relevance
-    pub fn search(&self, query: &str, top_k: usize, ef_search: usize, min_score: f32) -> Result<Vec<SearchResult>> {
-        println!("🔍 VectorSearchEngine::search() called with query: '{}'", query);
+    pub fn search(&self, query: &str, top_k: usize, ef_search: usize, min_score: f32, fuzzy_enabled: bool) -> Result<Vec<SearchResult>> {
+        println!("🔍 VectorSearchEngine::search() called with query: '{}' (fuzzy={})", query, fuzzy_enabled);
         println!("   Index contains {} vectors", self.index.len());
 
         // Generate query embedding
@@ -188,10 +192,11 @@ impl VectorSearchEngine {
             .context("HNSW search failed")?;
         println!("   HNSW returned {} candidates for hybrid re-ranking", raw_results.len());
 
-        // Prepare query terms for keyword matching (lowercase, split on whitespace)
+        // Prepare query terms for keyword matching (lowercase, split on whitespace AND separators)
+        // This handles compound terms like "curriculum-vitae" → ["curriculum", "vitae"]
         let query_terms: Vec<String> = query
             .to_lowercase()
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
             .filter(|t| t.len() >= 2) // Skip very short terms
             .map(|s| s.to_string())
             .collect();
@@ -216,10 +221,10 @@ impl VectorSearchEngine {
                 let semantic_score = 1.0 - (distance_squared / 2.0).min(1.0);
 
                 // === 2. KEYWORD SCORE (BM25-style) ===
-                let keyword_score = Self::calculate_keyword_score(&query_terms, &chunk.text);
+                let keyword_score = Self::calculate_keyword_score(&query_terms, &chunk.text, fuzzy_enabled);
 
                 // === 3. FILENAME SCORE ===
-                let filename_score = Self::calculate_filename_score(&query_terms, &file_path);
+                let filename_score = Self::calculate_filename_score(&query_terms, &file_path, fuzzy_enabled);
 
                 // === HYBRID SCORE ===
                 let hybrid_score = WEIGHT_SEMANTIC * semantic_score
@@ -259,14 +264,41 @@ impl VectorSearchEngine {
         Ok(results)
     }
 
+    /// Check if two terms match (exact or fuzzy)
+    fn terms_match(query_term: &str, target_word: &str, fuzzy_enabled: bool) -> bool {
+        if query_term == target_word {
+            return true;
+        }
+
+        // Fuzzy matching only for terms >= 4 chars to avoid false positives
+        if fuzzy_enabled && query_term.len() >= 4 && target_word.len() >= 3 {
+            // Levenshtein distance ≤ 1 for typo tolerance
+            levenshtein(query_term, target_word) <= 1
+        } else {
+            false
+        }
+    }
+
+    /// Count fuzzy matches of a term in text
+    fn count_fuzzy_matches(term: &str, text_words: &[&str], fuzzy_enabled: bool) -> usize {
+        text_words.iter()
+            .filter(|word| Self::terms_match(term, word, fuzzy_enabled))
+            .count()
+    }
+
     /// Calculate keyword score (BM25-style term frequency)
-    fn calculate_keyword_score(query_terms: &[String], text: &str) -> f32 {
+    fn calculate_keyword_score(query_terms: &[String], text: &str, fuzzy_enabled: bool) -> f32 {
         if query_terms.is_empty() {
             return 0.0;
         }
 
         let text_lower = text.to_lowercase();
-        let text_words: Vec<&str> = text_lower.split_whitespace().collect();
+        // Split on whitespace AND common separators (hyphens, underscores)
+        // This handles compound terms like "curriculum-vitae" → ["curriculum", "vitae"]
+        let text_words: Vec<&str> = text_lower
+            .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+            .filter(|s| !s.is_empty())
+            .collect();
         let doc_len = text_words.len() as f32;
 
         if doc_len == 0.0 {
@@ -275,10 +307,17 @@ impl VectorSearchEngine {
 
         let mut total_score = 0.0;
         let avg_doc_len = 200.0; // Approximate average chunk length
+        let mut matched_terms = 0;
 
         for term in query_terms {
-            // Count occurrences of term in text
-            let tf = text_lower.matches(term.as_str()).count() as f32;
+            // Count occurrences of term in text (exact or fuzzy)
+            let tf = if fuzzy_enabled && term.len() >= 4 {
+                // Use fuzzy matching for longer terms
+                Self::count_fuzzy_matches(term, &text_words, true) as f32
+            } else {
+                // Exact matching for short terms or when fuzzy is disabled
+                text_lower.matches(term.as_str()).count() as f32
+            };
 
             if tf > 0.0 {
                 // BM25-style scoring: tf / (tf + k1 * (1 - b + b * doc_len / avg_doc_len))
@@ -287,6 +326,7 @@ impl VectorSearchEngine {
                 let b = 0.75;
                 let term_score = tf / (tf + k1 * (1.0 - b + b * doc_len / avg_doc_len));
                 total_score += term_score;
+                matched_terms += 1;
             }
         }
 
@@ -294,7 +334,12 @@ impl VectorSearchEngine {
         let normalized = total_score / query_terms.len() as f32;
 
         // Boost if ALL query terms are present (phrase-like matching)
-        let all_terms_present = query_terms.iter().all(|t| text_lower.contains(t.as_str()));
+        let all_terms_present = if fuzzy_enabled {
+            matched_terms == query_terms.len()
+        } else {
+            query_terms.iter().all(|t| text_lower.contains(t.as_str()))
+        };
+
         if all_terms_present && query_terms.len() > 1 {
             (normalized * 1.5).min(1.0) // 50% boost for complete phrase
         } else {
@@ -303,7 +348,7 @@ impl VectorSearchEngine {
     }
 
     /// Calculate filename match score
-    fn calculate_filename_score(query_terms: &[String], file_path: &str) -> f32 {
+    fn calculate_filename_score(query_terms: &[String], file_path: &str, fuzzy_enabled: bool) -> f32 {
         if query_terms.is_empty() {
             return 0.0;
         }
@@ -328,10 +373,22 @@ impl VectorSearchEngine {
             .replace('-', " ")
             .replace('.', " ");
 
+        // Split filename into words for fuzzy matching
+        let filename_words: Vec<&str> = filename_normalized.split_whitespace().collect();
+
         let mut matches = 0;
         for term in query_terms {
+            // Check exact match first
             if filename.contains(term.as_str()) || filename_normalized.contains(term.as_str()) {
                 matches += 1;
+            } else if fuzzy_enabled && term.len() >= 4 {
+                // Try fuzzy matching on filename words
+                for word in &filename_words {
+                    if Self::terms_match(term, word, true) {
+                        matches += 1;
+                        break;
+                    }
+                }
             }
         }
 

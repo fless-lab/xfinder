@@ -147,6 +147,34 @@ pub struct AssistMeSource {
     pub chunk_index: usize,
 }
 
+// Mode d'affichage dans Assist Me
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistMeViewMode {
+    Chat,   // Mode conversationnel avec LLM (défaut)
+    Geek,   // Mode technique avec chunks et scores
+}
+
+impl Default for AssistMeViewMode {
+    fn default() -> Self {
+        AssistMeViewMode::Chat
+    }
+}
+
+// Message dans le chat Assist Me
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    pub sources: Vec<AssistMeSource>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
 pub struct XFinderApp {
     pub search_query: String,
     pub search_results: Vec<SearchResult>,      // Résultats filtrés/triés (affichés)
@@ -216,6 +244,12 @@ pub struct XFinderApp {
     model_min_score: f32,
     model_top_k: usize,
     model_ef_search: usize,
+    // Fuzzy matching for Assist Me (typo tolerance)
+    pub assist_me_fuzzy_enabled: bool,
+    // Assist Me view mode (Chat vs Geek)
+    pub assist_me_view_mode: AssistMeViewMode,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_input: String,
     // System integration
     pub system_tray: Option<SystemTray>,
     pub scheduler: Option<Scheduler>,
@@ -328,6 +362,12 @@ impl Default for XFinderApp {
             model_min_score: 0.3,
             model_top_k: 10,
             model_ef_search: 200,
+            // Fuzzy matching (typo tolerance) - disabled by default
+            assist_me_fuzzy_enabled: false,
+            // Assist Me view mode - Chat by default
+            assist_me_view_mode: AssistMeViewMode::default(),
+            chat_messages: Vec::new(),
+            chat_input: String::new(),
             // System integration
             system_tray: None,  // ⚡ Lazy loaded
             scheduler: None,  // Sera initialisé après si activé dans la config
@@ -1275,6 +1315,7 @@ impl XFinderApp {
         let top_k = self.model_top_k;
         let ef_search = self.model_ef_search;
         let min_score = self.model_min_score;
+        let fuzzy_enabled = self.assist_me_fuzzy_enabled;
 
         // Créer un channel pour recevoir les résultats
         let (tx, rx) = unbounded::<Vec<AssistMeSource>>();
@@ -1282,10 +1323,10 @@ impl XFinderApp {
 
         // Lancer la recherche dans un thread séparé
         std::thread::spawn(move || {
-            println!("🔍 Searching for: '{}' (top_k={}, ef_search={}, min_score={})",
-                     query, top_k, ef_search, min_score);
+            println!("🔍 Searching for: '{}' (top_k={}, ef_search={}, min_score={}, fuzzy={})",
+                     query, top_k, ef_search, min_score, fuzzy_enabled);
 
-            match vector_engine.lock().unwrap().search(&query, top_k, ef_search, min_score) {
+            match vector_engine.lock().unwrap().search(&query, top_k, ef_search, min_score, fuzzy_enabled) {
                 Ok(results) => {
                     println!("✅ Found {} results", results.len());
 
@@ -1356,14 +1397,43 @@ impl XFinderApp {
     fn process_search_results(&mut self) {
         if let Some(ref rx) = self.search_results_rx {
             if let Ok(sources) = rx.try_recv() {
-                self.assist_me_results = sources;
+                self.assist_me_results = sources.clone();
                 self.assist_me_loading = false;
                 self.search_results_rx = None; // Fermer le channel
 
                 if self.assist_me_results.is_empty() {
                     self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
+
+                    // En mode Chat, ajouter un message d'erreur
+                    if self.assist_me_view_mode == AssistMeViewMode::Chat {
+                        let assistant_msg = ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: "❌ Je n'ai pas trouvé de documents pertinents pour votre question. Essayez de reformuler ou d'utiliser d'autres mots-clés.".to_string(),
+                            sources: Vec::new(),
+                            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                        };
+                        self.chat_messages.push(assistant_msg);
+                    }
                 } else {
                     self.assist_me_error = Some(format!("✅ {} sources trouvées", self.assist_me_results.len()));
+
+                    // En mode Chat, ajouter un message avec les sources
+                    if self.assist_me_view_mode == AssistMeViewMode::Chat {
+                        // Pour l'instant, message simple avec sources
+                        // Plus tard, on appellera le LLM pour générer une vraie réponse
+                        let response_text = format!(
+                            "J'ai trouvé {} document(s) qui pourraient répondre à votre question :",
+                            sources.len()
+                        );
+
+                        let assistant_msg = ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: response_text,
+                            sources: sources,
+                            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                        };
+                        self.chat_messages.push(assistant_msg);
+                    }
                 }
 
                 println!("✅ Search results received: {} sources", self.assist_me_results.len());

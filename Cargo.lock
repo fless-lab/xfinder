@@ -6775,6 +6775,7 @@ dependencies = [
  "rodio",
  "rusqlite",
  "serde",
+ "strsim",
  "tantivy",
  "tempfile",
  "tokenizers",
