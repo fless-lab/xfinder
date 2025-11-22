@@ -164,14 +164,15 @@ impl VectorSearchEngine {
         Ok(chunks.len())
     }
 
-    /// Search for similar content
+    /// Search for similar content using HYBRID SEARCH
+    /// Combines: semantic (embeddings) + keyword (BM25) + filename matching
     ///
     /// # Arguments
     /// * `query` - Natural language query
     /// * `top_k` - Number of results to return
     ///
     /// # Returns
-    /// Vec of search results sorted by relevance
+    /// Vec of search results sorted by hybrid relevance
     pub fn search(&self, query: &str, top_k: usize, ef_search: usize, min_score: f32) -> Result<Vec<SearchResult>> {
         println!("🔍 VectorSearchEngine::search() called with query: '{}'", query);
         println!("   Index contains {} vectors", self.index.len());
@@ -181,20 +182,26 @@ impl VectorSearchEngine {
             .context("Failed to generate query embedding")?;
         println!("   Query embedding generated: {} dims", query_embedding.len());
 
-        // Search HNSW index with model-specific ef_search
-        let raw_results = self.index.search(&query_embedding, top_k, ef_search)
+        // Search HNSW index - get more candidates for re-ranking
+        let candidates_count = (top_k * 3).max(30); // Get 3x candidates for hybrid re-ranking
+        let raw_results = self.index.search(&query_embedding, candidates_count, ef_search)
             .context("HNSW search failed")?;
-        println!("   HNSW returned {} raw results", raw_results.len());
+        println!("   HNSW returned {} candidates for hybrid re-ranking", raw_results.len());
 
-        // Debug: Show raw distances from HNSW
-        println!("   📊 Raw HNSW distances (top 5):");
-        for (i, (chunk_id, distance)) in raw_results.iter().take(5).enumerate() {
-            let score = 1.0 - (distance * distance / 2.0).min(1.0);
-            println!("      #{}: chunk_id={}, L2_dist={:.4}, score={:.2}%",
-                     i+1, chunk_id, distance, score * 100.0);
-        }
+        // Prepare query terms for keyword matching (lowercase, split on whitespace)
+        let query_terms: Vec<String> = query
+            .to_lowercase()
+            .split_whitespace()
+            .filter(|t| t.len() >= 2) // Skip very short terms
+            .map(|s| s.to_string())
+            .collect();
 
-        // Fetch metadata from database
+        // Hybrid scoring weights
+        const WEIGHT_SEMANTIC: f32 = 0.50;  // 50% semantic similarity
+        const WEIGHT_KEYWORD: f32 = 0.30;   // 30% keyword in chunk
+        const WEIGHT_FILENAME: f32 = 0.20;  // 20% filename match
+
+        // Fetch metadata and calculate hybrid scores
         let mut results = Vec::new();
         for (chunk_id, distance) in raw_results {
             // Get chunk from database
@@ -204,26 +211,138 @@ impl VectorSearchEngine {
                     crate::database::queries::get_path_by_file_id(conn, chunk.file_id)
                 })?.unwrap_or_else(|| format!("Unknown file (id: {})", chunk.file_id));
 
-                // Convert L2 distance to cosine similarity (for normalized vectors)
-                // For normalized vectors: cosine_sim = 1 - (distance² / 2)
-                // This gives much better scores: 0.0 (orthogonal) to 1.0 (identical)
+                // === 1. SEMANTIC SCORE ===
                 let distance_squared = distance * distance;
-                let score = 1.0 - (distance_squared / 2.0).min(1.0); // Clamp to [0, 1]
+                let semantic_score = 1.0 - (distance_squared / 2.0).min(1.0);
 
-                // Filter low-quality matches using model-specific min_score
-                if score > min_score {
+                // === 2. KEYWORD SCORE (BM25-style) ===
+                let keyword_score = Self::calculate_keyword_score(&query_terms, &chunk.text);
+
+                // === 3. FILENAME SCORE ===
+                let filename_score = Self::calculate_filename_score(&query_terms, &file_path);
+
+                // === HYBRID SCORE ===
+                let hybrid_score = WEIGHT_SEMANTIC * semantic_score
+                    + WEIGHT_KEYWORD * keyword_score
+                    + WEIGHT_FILENAME * filename_score;
+
+                // Filter low-quality matches
+                if hybrid_score > min_score {
                     results.push(SearchResult {
                         chunk_id,
                         file_id: chunk.file_id,
                         text: chunk.text,
                         file_path,
-                        score,
+                        score: hybrid_score,
                     });
                 }
             }
         }
 
+        // Sort by hybrid score (descending)
+        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Return top_k results
+        results.truncate(top_k);
+
+        // Debug: Show hybrid scores
+        println!("   📊 Hybrid search results (top 5):");
+        for (i, result) in results.iter().take(5).enumerate() {
+            let filename = std::path::Path::new(&result.file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?");
+            println!("      #{}: {:.1}% - {}", i+1, result.score * 100.0, filename);
+        }
+
+        println!("✅ Found {} results after hybrid re-ranking", results.len());
         Ok(results)
+    }
+
+    /// Calculate keyword score (BM25-style term frequency)
+    fn calculate_keyword_score(query_terms: &[String], text: &str) -> f32 {
+        if query_terms.is_empty() {
+            return 0.0;
+        }
+
+        let text_lower = text.to_lowercase();
+        let text_words: Vec<&str> = text_lower.split_whitespace().collect();
+        let doc_len = text_words.len() as f32;
+
+        if doc_len == 0.0 {
+            return 0.0;
+        }
+
+        let mut total_score = 0.0;
+        let avg_doc_len = 200.0; // Approximate average chunk length
+
+        for term in query_terms {
+            // Count occurrences of term in text
+            let tf = text_lower.matches(term.as_str()).count() as f32;
+
+            if tf > 0.0 {
+                // BM25-style scoring: tf / (tf + k1 * (1 - b + b * doc_len / avg_doc_len))
+                // Using k1=1.2, b=0.75 (standard values)
+                let k1 = 1.2;
+                let b = 0.75;
+                let term_score = tf / (tf + k1 * (1.0 - b + b * doc_len / avg_doc_len));
+                total_score += term_score;
+            }
+        }
+
+        // Normalize by number of query terms
+        let normalized = total_score / query_terms.len() as f32;
+
+        // Boost if ALL query terms are present (phrase-like matching)
+        let all_terms_present = query_terms.iter().all(|t| text_lower.contains(t.as_str()));
+        if all_terms_present && query_terms.len() > 1 {
+            (normalized * 1.5).min(1.0) // 50% boost for complete phrase
+        } else {
+            normalized.min(1.0)
+        }
+    }
+
+    /// Calculate filename match score
+    fn calculate_filename_score(query_terms: &[String], file_path: &str) -> f32 {
+        if query_terms.is_empty() {
+            return 0.0;
+        }
+
+        // Extract filename from path
+        let filename = std::path::Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        // Also check filename without extension
+        let filename_stem = std::path::Path::new(file_path)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        // Replace common separators with spaces for matching
+        let filename_normalized = filename_stem
+            .replace('_', " ")
+            .replace('-', " ")
+            .replace('.', " ");
+
+        let mut matches = 0;
+        for term in query_terms {
+            if filename.contains(term.as_str()) || filename_normalized.contains(term.as_str()) {
+                matches += 1;
+            }
+        }
+
+        let match_ratio = matches as f32 / query_terms.len() as f32;
+
+        // Big boost if ALL terms are in filename
+        if matches == query_terms.len() && query_terms.len() > 1 {
+            1.0 // Perfect filename match
+        } else {
+            match_ratio * 0.8 // Partial match
+        }
     }
 
     /// Save HNSW index to disk
