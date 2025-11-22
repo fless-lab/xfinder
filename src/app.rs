@@ -1400,6 +1400,65 @@ impl XFinderApp {
         });
     }
 
+    /// Charge le contenu complet des top N fichiers sources
+    /// Retourne: Vec<(filename, full_content, score)>
+    fn load_full_documents(
+        sources: &[AssistMeSource],
+        max_docs: usize,
+        max_words_per_doc: usize,
+    ) -> Vec<(String, String, f32)> {
+        use crate::extractors::extract_text_from_file;
+        use std::collections::HashSet;
+
+        let mut result = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+
+        for source in sources {
+            // Skip si on a déjà ce fichier
+            if seen_files.contains(&source.file_path) {
+                continue;
+            }
+
+            // Stop si on a assez de docs
+            if result.len() >= max_docs {
+                break;
+            }
+
+            // Charger le contenu complet du fichier
+            match extract_text_from_file(&source.file_path) {
+                Ok(content) => {
+                    // Compter les mots
+                    let word_count = content.split_whitespace().count();
+
+                    // Tronquer si trop long (par mots)
+                    let final_content = if word_count > max_words_per_doc {
+                        let truncated: String = content
+                            .split_whitespace()
+                            .take(max_words_per_doc)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{}\n[... document tronqué ...]", truncated)
+                    } else {
+                        content
+                    };
+
+                    println!("📄 Loaded full doc: {} ({} words)", source.filename, word_count.min(max_words_per_doc));
+
+                    result.push((source.filename.clone(), final_content, source.score));
+                    seen_files.insert(source.file_path.clone());
+                }
+                Err(e) => {
+                    // Fallback: utiliser l'excerpt du chunk
+                    eprintln!("⚠️ Could not load {}: {}", source.filename, e);
+                    result.push((source.filename.clone(), source.excerpt.clone(), source.score));
+                    seen_files.insert(source.file_path.clone());
+                }
+            }
+        }
+
+        result
+    }
+
     /// Traite les résultats de recherche sémantique
     fn process_search_results(&mut self) {
         if let Some(ref rx) = self.search_results_rx {
@@ -1427,15 +1486,11 @@ impl XFinderApp {
                     // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
                         let response_text = if let Some(ref groq) = self.groq_client {
-                            // Préparer le contexte pour le LLM
-                            let context_chunks: Vec<(String, String, f32)> = sources
-                                .iter()
-                                .take(5) // Top 5 sources pour le contexte
-                                .map(|s| (s.filename.clone(), s.excerpt.clone(), s.score))
-                                .collect();
+                            // OPTION B: Charger les documents COMPLETS des top sources
+                            let context_docs = Self::load_full_documents(&sources, 3, 8000);
 
-                            // Appeler Groq pour générer la réponse
-                            match groq.generate_rag_response(&self.assist_me_query, &context_chunks) {
+                            // Appeler Groq avec le contexte complet
+                            match groq.generate_rag_response(&self.assist_me_query, &context_docs) {
                                 Ok(response) => response,
                                 Err(e) => {
                                     eprintln!("⚠️ Erreur Groq: {}", e);

@@ -126,59 +126,141 @@ fn render_chat_welcome(ui: &mut egui::Ui, app: &mut XFinderApp) {
 
 fn render_chat_message(ui: &mut egui::Ui, message: &ChatMessage) {
     let is_user = message.role == ChatRole::User;
+    let max_width = 600.0; // Largeur max fixe pour les messages
 
+    // Conteneur avec marge
     ui.horizontal(|ui| {
+        // Espacement pour aligner à droite (user) ou à gauche (assistant)
         if is_user {
-            ui.add_space(ui.available_width() * 0.2); // Aligner à droite
+            ui.add_space(ui.available_width().max(max_width + 50.0) - max_width - 20.0);
+        } else {
+            ui.add_space(20.0);
         }
 
         egui::Frame::none()
             .fill(if is_user {
                 egui::Color32::from_rgb(0, 122, 255) // Bleu pour user
             } else {
-                ui.visuals().faint_bg_color // Gris pour assistant
+                egui::Color32::from_rgb(50, 50, 55) // Gris foncé pour assistant
             })
-            .inner_margin(egui::Margin::same(12.0))
+            .inner_margin(egui::Margin::same(14.0))
             .rounding(egui::Rounding::same(12.0))
             .show(ui, |ui| {
-                ui.set_max_width(ui.available_width() * 0.8);
+                ui.set_max_width(max_width);
 
                 // Contenu du message
                 ui.label(
                     egui::RichText::new(&message.content)
-                        .color(if is_user { egui::Color32::WHITE } else { ui.visuals().text_color() })
+                        .color(if is_user { egui::Color32::WHITE } else { egui::Color32::from_rgb(230, 230, 230) })
                 );
 
                 // Sources (si assistant et sources disponibles)
                 if !is_user && !message.sources.is_empty() {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(5.0);
-                    ui.label(egui::RichText::new("📎 Sources:").small().strong());
+                    ui.add_space(12.0);
 
-                    for (idx, source) in message.sources.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("[{}]", idx + 1)).small());
-                            if ui.link(egui::RichText::new(&source.filename).small()).clicked() {
-                                let _ = opener::open(&source.file_path);
-                            }
-                            ui.label(egui::RichText::new(format!("({:.0}%)", source.score * 100.0)).small().weak());
-                        });
-                    }
+                    // Collapsible sources section
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("📎 {} source(s)", message.sources.len()))
+                            .small()
+                            .color(egui::Color32::from_rgb(150, 150, 150))
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (idx, source) in message.sources.iter().enumerate() {
+                            render_source_item(ui, idx + 1, source);
+                        }
+                    });
                 }
 
-                // Timestamp
+                // Timestamp en bas à droite
+                ui.add_space(5.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.label(
                         egui::RichText::new(&message.timestamp)
                             .small()
-                            .weak()
+                            .color(egui::Color32::from_rgb(100, 100, 100))
                     );
                 });
             });
+    });
+}
 
-        if !is_user {
-            ui.add_space(ui.available_width() * 0.2); // Aligner à gauche
+/// Affiche une source avec menu contextuel
+fn render_source_item(ui: &mut egui::Ui, index: usize, source: &crate::app::AssistMeSource) {
+    ui.horizontal(|ui| {
+        // Badge numéro
+        ui.label(
+            egui::RichText::new(format!("[{}]", index))
+                .small()
+                .color(egui::Color32::from_rgb(100, 180, 255))
+        );
+
+        // Nom du fichier (cliquable avec menu contextuel)
+        let response = ui.add(
+            egui::Label::new(
+                egui::RichText::new(&source.filename)
+                    .small()
+                    .color(egui::Color32::from_rgb(100, 180, 255))
+                    .underline()
+            ).sense(egui::Sense::click())
+        );
+
+        // Score
+        ui.label(
+            egui::RichText::new(format!("{:.0}%", source.score * 100.0))
+                .small()
+                .color(egui::Color32::from_rgb(100, 100, 100))
+        );
+
+        // Menu contextuel au clic
+        response.context_menu(|ui| {
+            ui.set_min_width(200.0);
+
+            ui.label(egui::RichText::new("📄 Détails du fichier").strong());
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.label("Nom:");
+                ui.label(&source.filename);
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Score:");
+                ui.label(format!("{:.1}%", source.score * 100.0));
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Chemin:");
+            });
+            ui.label(
+                egui::RichText::new(&source.file_path)
+                    .small()
+                    .color(egui::Color32::from_rgb(150, 150, 150))
+            );
+
+            ui.separator();
+
+            if ui.button("📂 Ouvrir le fichier").clicked() {
+                let _ = opener::open(&source.file_path);
+                ui.close_menu();
+            }
+
+            if ui.button("📁 Ouvrir le dossier").clicked() {
+                if let Some(parent) = std::path::Path::new(&source.file_path).parent() {
+                    let _ = opener::open(parent);
+                }
+                ui.close_menu();
+            }
+
+            if ui.button("📋 Copier le chemin").clicked() {
+                ui.ctx().copy_text(source.file_path.clone());
+                ui.close_menu();
+            }
+        });
+
+        // Double-clic pour ouvrir directement
+        if response.double_clicked() {
+            let _ = opener::open(&source.file_path);
         }
     });
 }

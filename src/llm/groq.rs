@@ -132,14 +132,14 @@ impl GroqClient {
             ));
         }
 
-        let system_prompt = r#"Tu es un assistant intelligent qui répond aux questions en te basant UNIQUEMENT sur les documents fournis dans le contexte.
+        let system_prompt = r#"Tu es un assistant de recherche documentaire. Tu aides l'utilisateur à trouver des informations dans ses documents.
 
-RÈGLES IMPORTANTES:
-1. Réponds UNIQUEMENT avec les informations présentes dans le contexte fourni
-2. Si l'information n'est pas dans le contexte, dis-le clairement
-3. Cite tes sources avec [Source X] quand tu utilises une information
-4. Réponds en français de manière concise et claire
-5. Ne fais PAS de suppositions au-delà du contexte fourni"#;
+RÈGLES:
+1. Réponds en te basant sur les documents fournis
+2. Cite tes sources entre crochets: [Source 1], [Source 2], etc.
+3. Sois concis mais informatif (2-4 phrases max)
+4. Si les documents contiennent des infos partielles, partage-les quand même
+5. Réponds toujours en français"#;
 
         let user_prompt = format!(
             "CONTEXTE (extraits de documents):\n{}\n\n---\n\nQUESTION: {}\n\nRéponds en te basant sur le contexte ci-dessus:",
