@@ -13,6 +13,7 @@ mod system;
 mod hash;
 mod vector;
 mod extractors;
+mod llm;
 
 // Tests désactivés temporairement (à corriger)
 // #[cfg(test)]

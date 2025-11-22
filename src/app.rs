@@ -14,6 +14,7 @@ use crate::database::Database;
 use crate::config::AppConfig;
 use crate::system::{SystemTray, Scheduler, restore_window, hide_from_taskbar, show_in_taskbar};
 use crate::vector::{VectorSearchEngine, SearchResult as VectorSearchResult};
+use crate::llm::{GroqClient, GroqConfig};
 use std::sync::Mutex;
 use chrono::NaiveDate;
 
@@ -250,6 +251,8 @@ pub struct XFinderApp {
     pub assist_me_view_mode: AssistMeViewMode,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
+    // Groq LLM client for RAG responses
+    groq_client: Option<GroqClient>,
     // System integration
     pub system_tray: Option<SystemTray>,
     pub scheduler: Option<Scheduler>,
@@ -368,6 +371,10 @@ impl Default for XFinderApp {
             assist_me_view_mode: AssistMeViewMode::default(),
             chat_messages: Vec::new(),
             chat_input: String::new(),
+            // Groq LLM client (loaded from config/groq.toml)
+            groq_client: GroqConfig::load()
+                .map(|config| GroqClient::from_config(&config))
+                .ok(),
             // System integration
             system_tray: None,  // ⚡ Lazy loaded
             scheduler: None,  // Sera initialisé après si activé dans la config
@@ -1408,7 +1415,7 @@ impl XFinderApp {
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
                         let assistant_msg = ChatMessage {
                             role: ChatRole::Assistant,
-                            content: "❌ Je n'ai pas trouvé de documents pertinents pour votre question. Essayez de reformuler ou d'utiliser d'autres mots-clés.".to_string(),
+                            content: "Je n'ai pas trouvé de documents pertinents pour votre question. Essayez de reformuler ou d'utiliser d'autres mots-clés.".to_string(),
                             sources: Vec::new(),
                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
                         };
@@ -1417,14 +1424,27 @@ impl XFinderApp {
                 } else {
                     self.assist_me_error = Some(format!("✅ {} sources trouvées", self.assist_me_results.len()));
 
-                    // En mode Chat, ajouter un message avec les sources
+                    // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
-                        // Pour l'instant, message simple avec sources
-                        // Plus tard, on appellera le LLM pour générer une vraie réponse
-                        let response_text = format!(
-                            "J'ai trouvé {} document(s) qui pourraient répondre à votre question :",
-                            sources.len()
-                        );
+                        let response_text = if let Some(ref groq) = self.groq_client {
+                            // Préparer le contexte pour le LLM
+                            let context_chunks: Vec<(String, String, f32)> = sources
+                                .iter()
+                                .take(5) // Top 5 sources pour le contexte
+                                .map(|s| (s.filename.clone(), s.excerpt.clone(), s.score))
+                                .collect();
+
+                            // Appeler Groq pour générer la réponse
+                            match groq.generate_rag_response(&self.assist_me_query, &context_chunks) {
+                                Ok(response) => response,
+                                Err(e) => {
+                                    eprintln!("⚠️ Erreur Groq: {}", e);
+                                    format!("J'ai trouvé {} document(s) pertinent(s), mais je n'ai pas pu générer une réponse détaillée.", sources.len())
+                                }
+                            }
+                        } else {
+                            format!("J'ai trouvé {} document(s) qui pourraient répondre à votre question.", sources.len())
+                        };
 
                         let assistant_msg = ChatMessage {
                             role: ChatRole::Assistant,

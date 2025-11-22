@@ -1,16 +1,52 @@
 // src/llm/groq.rs
-// Client pour l'API Groq (LLM ultra-rapide)
+// Client pour l'API Groq (LLM ultra-rapide) avec streaming
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 const GROQ_API_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
-const DEFAULT_MODEL: &str = "llama-3.1-8b-instant";
+
+/// Configuration Groq (chargée depuis config/groq.toml)
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroqConfig {
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroqConfigFile {
+    groq: GroqConfig,
+}
+
+impl GroqConfig {
+    /// Charge la config depuis config/groq.toml
+    pub fn load() -> Result<Self> {
+        let config_path = Path::new("config/groq.toml");
+
+        if !config_path.exists() {
+            anyhow::bail!("Fichier config/groq.toml non trouvé. Créez-le avec votre clé API Groq.");
+        }
+
+        let content = std::fs::read_to_string(config_path)
+            .context("Erreur lecture config/groq.toml")?;
+
+        let config_file: GroqConfigFile = toml::from_str(&content)
+            .context("Erreur parsing config/groq.toml")?;
+
+        Ok(config_file.groq)
+    }
+}
 
 #[derive(Clone)]
 pub struct GroqClient {
     api_key: String,
     model: String,
+    max_tokens: u32,
+    temperature: f32,
     client: reqwest::blocking::Client,
 }
 
@@ -20,6 +56,7 @@ struct ChatRequest {
     messages: Vec<Message>,
     max_tokens: u32,
     temperature: f32,
+    stream: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -35,35 +72,55 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct Choice {
-    message: Message,
+    message: Option<Message>,
+    delta: Option<Delta>,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    choices: Vec<Choice>,
 }
 
 impl GroqClient {
-    /// Crée un nouveau client Groq
+    /// Crée un nouveau client depuis la config
+    pub fn from_config(config: &GroqConfig) -> Self {
+        Self {
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            max_tokens: config.max_tokens.unwrap_or(1024),
+            temperature: config.temperature.unwrap_or(0.3),
+            client: reqwest::blocking::Client::new(),
+        }
+    }
+
+    /// Crée un client avec API key directement
     pub fn new(api_key: &str) -> Self {
         Self {
             api_key: api_key.to_string(),
-            model: DEFAULT_MODEL.to_string(),
+            model: "llama-3.1-8b-instant".to_string(),
+            max_tokens: 1024,
+            temperature: 0.3,
             client: reqwest::blocking::Client::new(),
         }
     }
 
-    /// Crée un client avec un modèle spécifique
-    pub fn with_model(api_key: &str, model: &str) -> Self {
-        Self {
-            api_key: api_key.to_string(),
-            model: model.to_string(),
-            client: reqwest::blocking::Client::new(),
-        }
-    }
-
-    /// Génère une réponse RAG basée sur la question et les chunks de contexte
-    pub fn generate_rag_response(
+    /// Génère une réponse RAG avec streaming
+    /// Le callback est appelé pour chaque chunk de texte reçu
+    pub fn generate_rag_response_stream<F>(
         &self,
         question: &str,
-        context_chunks: &[(String, String, f32)], // (filename, text, score)
-    ) -> Result<String> {
-        // Construire le contexte à partir des chunks
+        context_chunks: &[(String, String, f32)],
+        mut on_chunk: F,
+    ) -> Result<String>
+    where
+        F: FnMut(&str),
+    {
+        // Construire le contexte
         let mut context = String::new();
         for (idx, (filename, text, score)) in context_chunks.iter().enumerate() {
             context.push_str(&format!(
@@ -75,7 +132,6 @@ impl GroqClient {
             ));
         }
 
-        // Prompt système optimisé pour RAG
         let system_prompt = r#"Tu es un assistant intelligent qui répond aux questions en te basant UNIQUEMENT sur les documents fournis dans le contexte.
 
 RÈGLES IMPORTANTES:
@@ -91,7 +147,6 @@ RÈGLES IMPORTANTES:
             question
         );
 
-        // Appel API
         let request = ChatRequest {
             model: self.model.clone(),
             messages: vec![
@@ -104,8 +159,9 @@ RÈGLES IMPORTANTES:
                     content: user_prompt,
                 },
             ],
-            max_tokens: 1024,
-            temperature: 0.3, // Bas pour des réponses plus factuelles
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            stream: true,
         };
 
         let response = self
@@ -123,42 +179,42 @@ RÈGLES IMPORTANTES:
             anyhow::bail!("Groq API error {}: {}", status, error_text);
         }
 
-        let chat_response: ChatResponse = response
-            .json()
-            .context("Erreur parsing réponse Groq")?;
+        // Lire le stream SSE
+        let mut full_response = String::new();
+        let reader = BufReader::new(response);
 
-        chat_response
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .ok_or_else(|| anyhow::anyhow!("Pas de réponse du modèle"))
+        for line in reader.lines() {
+            let line = line.context("Erreur lecture stream")?;
+
+            if line.starts_with("data: ") {
+                let data = &line[6..];
+
+                if data == "[DONE]" {
+                    break;
+                }
+
+                if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
+                    if let Some(choice) = chunk.choices.first() {
+                        if let Some(delta) = &choice.delta {
+                            if let Some(content) = &delta.content {
+                                full_response.push_str(content);
+                                on_chunk(content);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(full_response)
     }
 
-    /// Test simple de connexion
-    pub fn test_connection(&self) -> Result<String> {
-        let request = ChatRequest {
-            model: self.model.clone(),
-            messages: vec![Message {
-                role: "user".to_string(),
-                content: "Réponds juste 'OK' si tu fonctionnes.".to_string(),
-            }],
-            max_tokens: 10,
-            temperature: 0.0,
-        };
-
-        let response = self
-            .client
-            .post(GROQ_API_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .context("Erreur connexion Groq")?;
-
-        if response.status().is_success() {
-            Ok("Connexion Groq OK".to_string())
-        } else {
-            Err(anyhow::anyhow!("Groq API error: {}", response.status()))
-        }
+    /// Génère une réponse RAG (sans streaming)
+    pub fn generate_rag_response(
+        &self,
+        question: &str,
+        context_chunks: &[(String, String, f32)],
+    ) -> Result<String> {
+        self.generate_rag_response_stream(question, context_chunks, |_| {})
     }
 }

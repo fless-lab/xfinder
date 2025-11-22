@@ -3,4 +3,4 @@
 
 pub mod groq;
 
-pub use groq::GroqClient;
+pub use groq::{GroqClient, GroqConfig};
