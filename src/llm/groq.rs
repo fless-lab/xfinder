@@ -217,4 +217,100 @@ RÈGLES:
     ) -> Result<String> {
         self.generate_rag_response_stream(question, context_chunks, |_| {})
     }
+
+    /// Génère une réponse RAG avec historique de conversation
+    /// Permet les questions de suivi naturelles
+    pub fn generate_rag_response_with_history(
+        &self,
+        question: &str,
+        context_chunks: &[(String, String, f32)],
+        conversation_history: &[(String, String)], // Vec<(role, content)>
+    ) -> Result<String> {
+        // Construire le contexte des documents
+        let mut context = String::new();
+        for (idx, (filename, text, score)) in context_chunks.iter().enumerate() {
+            context.push_str(&format!(
+                "\n---\n[Source {}: {} (pertinence: {:.0}%)]\n{}\n",
+                idx + 1,
+                filename,
+                score * 100.0,
+                text
+            ));
+        }
+
+        let system_prompt = format!(
+            r#"Tu es un assistant de recherche documentaire. Tu aides l'utilisateur à trouver des informations dans ses documents.
+
+DOCUMENTS DISPONIBLES:
+{}
+
+RÈGLES:
+1. Réponds en te basant sur les documents ci-dessus
+2. Cite tes sources entre crochets: [Source 1], [Source 2], etc.
+3. Sois concis mais informatif
+4. Si les documents contiennent des infos partielles, partage-les quand même
+5. Réponds toujours en français
+6. Tu peux te référer aux échanges précédents pour comprendre le contexte"#,
+            context
+        );
+
+        // Construire les messages avec l'historique
+        let mut messages = vec![
+            Message {
+                role: "system".to_string(),
+                content: system_prompt,
+            },
+        ];
+
+        // Ajouter l'historique de conversation (limité aux derniers échanges)
+        // On garde max 4 messages (2 échanges) pour économiser les tokens
+        let history_start = conversation_history.len().saturating_sub(4);
+        for (role, content) in &conversation_history[history_start..] {
+            messages.push(Message {
+                role: role.clone(),
+                content: content.clone(),
+            });
+        }
+
+        // Ajouter la nouvelle question
+        messages.push(Message {
+            role: "user".to_string(),
+            content: question.to_string(),
+        });
+
+        let request = ChatRequest {
+            model: self.model.clone(),
+            messages,
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            stream: false, // Pas de streaming pour simplifier
+        };
+
+        let response = self
+            .client
+            .post(GROQ_API_URL)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Content-Type", "application/json")
+            .json(&request)
+            .send()
+            .context("Erreur connexion Groq API")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let error_text = response.text().unwrap_or_default();
+            anyhow::bail!("Groq API error {}: {}", status, error_text);
+        }
+
+        // Parser la réponse JSON
+        let response_text = response.text().context("Erreur lecture réponse")?;
+        let parsed: serde_json::Value = serde_json::from_str(&response_text)
+            .context("Erreur parsing JSON")?;
+
+        // Extraire le contenu de la réponse
+        if let Some(content) = parsed["choices"][0]["message"]["content"].as_str() {
+            Ok(content.to_string())
+        } else {
+            anyhow::bail!("Format de réponse inattendu: {}", response_text)
+        }
+    }
 }

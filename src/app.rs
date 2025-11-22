@@ -1502,11 +1502,22 @@ impl XFinderApp {
                         let response_text = if let Some(ref groq) = self.groq_client {
                             // Charger les documents avec allocation dynamique selon pertinence
                             // Limite: Groq free tier = 6000 tokens max
-                            // Budget total: ~2400 mots ≈ 3200 tokens (laisse ~2800 pour prompt+réponse)
-                            let context_docs = Self::load_full_documents(&sources, 5, 2400);
+                            // Budget réduit à ~1800 mots pour laisser place à l'historique
+                            let context_docs = Self::load_full_documents(&sources, 3, 1800);
 
-                            // Appeler Groq avec le contexte
-                            match groq.generate_rag_response(&self.assist_me_query, &context_docs) {
+                            // Construire l'historique de conversation (user/assistant pairs)
+                            let history: Vec<(String, String)> = self.chat_messages.iter()
+                                .map(|msg| {
+                                    let role = match msg.role {
+                                        ChatRole::User => "user".to_string(),
+                                        ChatRole::Assistant => "assistant".to_string(),
+                                    };
+                                    (role, msg.content.clone())
+                                })
+                                .collect();
+
+                            // Appeler Groq avec le contexte ET l'historique
+                            match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
                                 Ok(response) => response,
                                 Err(e) => {
                                     eprintln!("⚠️ Erreur Groq: {}", e);
