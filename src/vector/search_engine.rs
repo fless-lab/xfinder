@@ -129,9 +129,15 @@ impl VectorSearchEngine {
         // Extract chunk texts for batch embedding
         let chunk_texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
 
-        // Generate embeddings in batch (more efficient)
-        let embeddings = self.embeddings.lock().unwrap().encode_batch(&chunk_texts)
-            .context("Failed to generate embeddings")?;
+        // Generate embeddings in batches (max 32 at a time to avoid OOM)
+        const MAX_BATCH_SIZE: usize = 32;
+        let mut embeddings = Vec::new();
+
+        for batch_chunk in chunk_texts.chunks(MAX_BATCH_SIZE) {
+            let batch_embeddings = self.embeddings.lock().unwrap().encode_batch(batch_chunk)
+                .context("Failed to generate embeddings")?;
+            embeddings.extend(batch_embeddings);
+        }
 
         // Insert chunks into database and HNSW index
         println!("   Inserting {} chunks into HNSW index and database...", chunks.len());
@@ -185,17 +191,22 @@ impl VectorSearchEngine {
         for (chunk_id, distance) in raw_results {
             // Get chunk from database
             if let Some(chunk) = self.database.get_semantic_chunk(chunk_id)? {
-                // Get file metadata
-                if let Some(file_meta) = self.database.get_file_metadata(chunk.file_id)? {
-                    // Convert distance to similarity score (0.0-1.0)
-                    // L2 distance: lower is better, convert to similarity
-                    let score = 1.0 / (1.0 + distance);
+                // Get file path from semantic_file_mappings
+                let file_path = self.database.with_conn(|conn| {
+                    crate::database::queries::get_path_by_file_id(conn, chunk.file_id)
+                })?.unwrap_or_else(|| format!("Unknown file (id: {})", chunk.file_id));
 
+                // Convert distance to similarity score (0.0-1.0)
+                // L2 distance: lower is better, convert to similarity
+                let score = 1.0 / (1.0 + distance);
+
+                // Only keep results with score > 0.3 (filter low-quality matches)
+                if score > 0.3 {
                     results.push(SearchResult {
                         chunk_id,
                         file_id: chunk.file_id,
                         text: chunk.text,
-                        file_path: file_meta.path,
+                        file_path,
                         score,
                     });
                 }
