@@ -118,10 +118,31 @@ fn render_suggestions(ui: &mut egui::Ui, app: &mut XFinderApp) {
             }
 
             if app.vector_indexing_in_progress.load(std::sync::atomic::Ordering::Relaxed) {
-                ui.spinner();
-                let count = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+                let indexed = app.vector_indexed_count.load(std::sync::atomic::Ordering::Relaxed);
+                let total = app.vector_total_files.load(std::sync::atomic::Ordering::Relaxed);
                 let chunks = app.vector_total_chunks.load(std::sync::atomic::Ordering::Relaxed);
-                ui.label(format!("📊 {} fichiers ({} chunks)", count, chunks));
+
+                ui.vertical(|ui| {
+                    // Phase 1: Scan en cours (total = 0)
+                    if total == 0 {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("🔍 Scan des fichiers en cours...");
+                        });
+                    } else {
+                        // Phase 2: Indexation avec progress bar
+                        let progress = if total > 0 { indexed as f32 / total as f32 } else { 0.0 };
+                        let progress_text = format!("📊 {}/{} fichiers ({} chunks) - {:.1}%",
+                                                    indexed, total, chunks, progress * 100.0);
+
+                        ui.add(egui::ProgressBar::new(progress)
+                            .text(progress_text)
+                            .animate(true));
+                    }
+                });
+
+                // Forcer le rafraîchissement régulier de l'UI pendant l'indexation
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         });
 

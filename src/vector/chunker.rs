@@ -19,9 +19,11 @@ pub struct ChunkConfig {
 impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
-            chunk_size: 512,
-            overlap: 128,  // ~25% overlap
-            min_chunk_size: 50,
+            // Smaller chunks = better semantic precision
+            // 128 words ≈ 1 paragraph, ideal for sentence-transformers
+            chunk_size: 128,
+            overlap: 32,   // ~25% overlap
+            min_chunk_size: 20,
         }
     }
 }

@@ -24,6 +24,28 @@ pub struct ModelDefinition {
     pub dimension: usize,
     pub languages: Option<Vec<String>>,
     pub description: Option<String>,
+
+    // Search parameters
+    #[serde(default = "default_min_score")]
+    pub min_score: f32,
+
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+
+    #[serde(default = "default_ef_search")]
+    pub ef_search: usize,
+}
+
+fn default_min_score() -> f32 {
+    0.3
+}
+
+fn default_top_k() -> usize {
+    10
+}
+
+fn default_ef_search() -> usize {
+    200
 }
 
 impl ModelsConfig {

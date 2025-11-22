@@ -45,7 +45,7 @@ hnsw_rs = "0.3"
 # === Embeddings (ONNX Runtime) ===
 # Using load-dynamic to avoid MSVC linking issues
 ort = { version = "2.0.0-rc.10", default-features = false, features = ["half", "load-dynamic"] }
-tokenizers = "0.15"
+tokenizers = "0.20"
 ndarray = "0.15"
 
 # === Serialization ===

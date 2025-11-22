@@ -211,6 +211,11 @@ pub struct XFinderApp {
     pub vector_indexing_in_progress: Arc<AtomicBool>,
     pub vector_indexed_count: Arc<std::sync::atomic::AtomicUsize>,
     pub vector_total_chunks: Arc<std::sync::atomic::AtomicUsize>,
+    pub vector_total_files: Arc<std::sync::atomic::AtomicUsize>,
+    // Model parameters (from models_config.toml)
+    model_min_score: f32,
+    model_top_k: usize,
+    model_ef_search: usize,
     // System integration
     pub system_tray: Option<SystemTray>,
     pub scheduler: Option<Scheduler>,
@@ -318,6 +323,11 @@ impl Default for XFinderApp {
             vector_indexing_in_progress: Arc::new(AtomicBool::new(false)),
             vector_indexed_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             vector_total_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            vector_total_files: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            // Model parameters (defaults, will be loaded from models_config.toml)
+            model_min_score: 0.3,
+            model_top_k: 10,
+            model_ef_search: 200,
             // System integration
             system_tray: None,  // ⚡ Lazy loaded
             scheduler: None,  // Sera initialisé après si activé dans la config
@@ -400,7 +410,13 @@ impl XFinderApp {
         }
 
         // Charger la configuration des modèles (models/models_config.toml)
-        let models_dir = PathBuf::from(&self.config.assist_me.models_dir);
+        // Les modèles doivent être dans le même dossier que l'exécutable
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let models_dir = exe_dir.join(&self.config.assist_me.models_dir);
         let models_config_path = models_dir.join("models_config.toml");
         
         println!("📂 Loading models config from: {}", models_config_path.display());
@@ -409,8 +425,37 @@ impl XFinderApp {
             Ok(models_config) => {
                 if let Some(model_def) = models_config.get_active_model() {
                     println!("🎯 Active model found: {} (dim={})", model_def.name, model_def.dimension);
+
+                    // Load and validate model-specific search parameters
+                    self.model_min_score = model_def.min_score;
+                    self.model_top_k = model_def.top_k;
+                    self.model_ef_search = model_def.ef_search;
+
+                    // Validate parameters
+                    if self.model_min_score < 0.0 || self.model_min_score > 1.0 {
+                        let err = format!("❌ Invalid min_score={} (must be between 0.0 and 1.0)", self.model_min_score);
+                        eprintln!("{}", err);
+                        self.assist_me_error = Some(err);
+                        return;
+                    }
+                    if self.model_top_k == 0 || self.model_top_k > 1000 {
+                        let err = format!("❌ Invalid top_k={} (must be between 1 and 1000)", self.model_top_k);
+                        eprintln!("{}", err);
+                        self.assist_me_error = Some(err);
+                        return;
+                    }
+                    if self.model_ef_search == 0 || self.model_ef_search > 10000 {
+                        let err = format!("❌ Invalid ef_search={} (must be between 1 and 10000)", self.model_ef_search);
+                        eprintln!("{}", err);
+                        self.assist_me_error = Some(err);
+                        return;
+                    }
+
+                    println!("   ✅ Search params: min_score={}, top_k={}, ef_search={}",
+                             self.model_min_score, self.model_top_k, self.model_ef_search);
+
                     let model_dir = models_dir.join(&model_def.path.replace("models/", "")); // Handle potential prefix
-                    
+
                     (
                         model_dir.join(&model_def.model_file),
                         model_dir.join(&model_def.tokenizer_file),
@@ -449,12 +494,17 @@ impl XFinderApp {
         println!("📍 Tokenizer: {}", tokenizer_path.display());
         println!("📍 HNSW index: {}", index_path.display());
 
-        // Vérifier que le modèle ONNX existe
-        if !model_path.exists() || !tokenizer_path.exists() {
-            self.assist_me_error = Some(
-                "❌ Modèle ONNX introuvable. Lancez: python scripts/download_model.py".to_string()
-            );
-            eprintln!("❌ ONNX model not found at: {}", model_path.display());
+        // Vérifier que le modèle ONNX et le tokenizer existent
+        if !model_path.exists() {
+            let err = format!("❌ ONNX model file not found: {}\n   Please ensure the model is downloaded correctly.", model_path.display());
+            eprintln!("{}", err);
+            self.assist_me_error = Some(err);
+            return;
+        }
+        if !tokenizer_path.exists() {
+            let err = format!("❌ Tokenizer file not found: {}\n   Please ensure the tokenizer is downloaded correctly.", tokenizer_path.display());
+            eprintln!("{}", err);
+            self.assist_me_error = Some(err);
             return;
         }
 
@@ -517,7 +567,8 @@ impl XFinderApp {
         self.vector_indexing_in_progress.store(true, Ordering::Relaxed);
         self.vector_indexed_count.store(0, Ordering::Relaxed);
         self.vector_total_chunks.store(0, Ordering::Relaxed);
-        self.assist_me_error = Some("🚀 Indexation vectorielle démarrée...".to_string());
+        self.vector_total_files.store(0, Ordering::Relaxed);
+        self.assist_me_error = Some("🚀 Scan des fichiers en cours...".to_string());
         println!("✅ Starting vector indexing...");
 
         // Collecter les fichiers à indexer
@@ -537,12 +588,14 @@ impl XFinderApp {
         let indexing_flag = self.vector_indexing_in_progress.clone();
         let indexed_count = self.vector_indexed_count.clone();
         let total_chunks_arc = self.vector_total_chunks.clone();
+        let total_files_arc = self.vector_total_files.clone();
 
         // Lancer dans un thread séparé pour ne pas bloquer l'UI
         std::thread::spawn(move || {
             println!("📂 Scanning {} paths for vector indexing...", scan_paths.len());
-            let mut total_files = 0;
-            let mut total_chunks = 0;
+
+            // === PHASE 1: Scanner TOUS les fichiers d'abord pour avoir le total ===
+            let mut all_files: Vec<String> = Vec::new();
 
             for (idx, path_str) in scan_paths.iter().enumerate() {
                 let scan_path = PathBuf::from(path_str);
@@ -555,7 +608,7 @@ impl XFinderApp {
 
                 // Scanner les fichiers
                 match scanner.scan_directory(
-                    & scan_path,
+                    &scan_path,
                     usize::MAX,  // Pas de limite
                     &excluded_extensions,
                     &excluded_patterns,
@@ -563,45 +616,8 @@ impl XFinderApp {
                 ) {
                     Ok(files) => {
                         println!("✅ Found {} files in {}", files.len(), path_str);
-                        
                         for file_entry in files {
-                            // Lire le contenu du fichier (avec support PDF/DOCX)
-                            match crate::extractors::extract_text_from_file(&file_entry.path) {
-                                Ok(content) => {
-                                    // Générer file_id unique
-                                    let file_id = blake3::hash(file_entry.path.as_bytes()).to_hex();
-                                    let file_id_num: i64 = file_id[..16].bytes()
-                                        .fold(0i64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as i64));
-
-                                    // Save mapping file_id → path dans database
-                                    if let Some(ref db) = database {
-                                        let _ = db.upsert_semantic_file_mapping(file_id_num, &file_entry.path);
-                                    }
-
-                                    // Indexer le fichier
-                                    match vector_engine.lock().unwrap().index_file(file_id_num, &content) {
-                                        Ok(chunk_count) => {
-                                            total_chunks += chunk_count;
-                                            total_files += 1;
-
-                                            // Mettre à jour l'UI en temps réel
-                                            indexed_count.store(total_files, Ordering::Relaxed);
-                                            total_chunks_arc.store(total_chunks, Ordering::Relaxed);
-
-                                            if total_files % 10 == 0 {
-                                                println!("📊 Indexed {} files ({} chunks)...", total_files, total_chunks);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            eprintln!("❌ Failed to index {}: {}", file_entry.path, e);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    // Fichier binaire ou erreur de lecture, skip
-                                    eprintln!("⚠️  Skipping {} (read error): {}", file_entry.path, e);
-                                }
-                            }
+                            all_files.push(file_entry.path);
                         }
                     }
                     Err(e) => {
@@ -610,7 +626,63 @@ impl XFinderApp {
                 }
             }
 
-            println!("✅ Indexation terminée: {} fichiers, {} chunks", total_files, total_chunks);
+            // Stocker le total pour l'UI
+            let total_to_index = all_files.len();
+            total_files_arc.store(total_to_index, Ordering::Relaxed);
+            println!("📊 Total files to index: {}", total_to_index);
+
+            // === PHASE 2: Indexer les fichiers avec progression ===
+            let mut indexed_files = 0usize;
+            let mut total_chunks = 0usize;
+
+            for (idx, file_path) in all_files.iter().enumerate() {
+                // Lire le contenu du fichier (avec support PDF/DOCX)
+                match crate::extractors::extract_text_from_file(file_path) {
+                    Ok(content) => {
+                        // Générer file_id unique
+                        let file_id = blake3::hash(file_path.as_bytes()).to_hex();
+                        let file_id_num: i64 = file_id[..16].bytes()
+                            .fold(0i64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as i64));
+
+                        // Save mapping file_id → path dans database
+                        if let Some(ref db) = database {
+                            let _ = db.upsert_semantic_file_mapping(file_id_num, file_path);
+                        }
+
+                        // Indexer le fichier
+                        match vector_engine.lock().unwrap().index_file(file_id_num, &content) {
+                            Ok(chunk_count) => {
+                                total_chunks += chunk_count;
+                                indexed_files += 1;
+
+                                // Mettre à jour l'UI en temps réel
+                                indexed_count.store(indexed_files, Ordering::Relaxed);
+                                total_chunks_arc.store(total_chunks, Ordering::Relaxed);
+
+                                if indexed_files % 10 == 0 || idx == total_to_index - 1 {
+                                    let progress = (indexed_files as f32 / total_to_index as f32) * 100.0;
+                                    println!("📊 [{:.1}%] Indexed {}/{} files ({} chunks)...",
+                                             progress, indexed_files, total_to_index, total_chunks);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("❌ Failed to index {}: {}", file_path, e);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Fichier binaire ou erreur de lecture, skip silencieusement
+                    }
+                }
+
+                // Yield régulièrement pour laisser respirer le thread UI
+                // et éviter de monopoliser le CPU
+                if idx % 5 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+
+            println!("✅ Indexation terminée: {} fichiers, {} chunks", indexed_files, total_chunks);
 
             // Sauvegarder l'index HNSW
             if let Err(e) = vector_engine.lock().unwrap().save() {
@@ -1200,6 +1272,9 @@ impl XFinderApp {
         let query = self.assist_me_query.clone();
         let vector_engine = self.vector_engine.as_ref().unwrap().clone();
         let database = self.database.clone();
+        let top_k = self.model_top_k;
+        let ef_search = self.model_ef_search;
+        let min_score = self.model_min_score;
 
         // Créer un channel pour recevoir les résultats
         let (tx, rx) = unbounded::<Vec<AssistMeSource>>();
@@ -1207,9 +1282,10 @@ impl XFinderApp {
 
         // Lancer la recherche dans un thread séparé
         std::thread::spawn(move || {
-            println!("🔍 Searching for: '{}'", query);
+            println!("🔍 Searching for: '{}' (top_k={}, ef_search={}, min_score={})",
+                     query, top_k, ef_search, min_score);
 
-            match vector_engine.lock().unwrap().search(&query, 10) {
+            match vector_engine.lock().unwrap().search(&query, top_k, ef_search, min_score) {
                 Ok(results) => {
                     println!("✅ Found {} results", results.len());
 

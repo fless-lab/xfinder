@@ -136,6 +136,7 @@ impl EmbeddingGenerator {
         // Prepare input tensors
         let mut input_ids = Vec::with_capacity(batch_size * max_len);
         let mut attention_mask = Vec::with_capacity(batch_size * max_len);
+        let mut attention_mask_for_pooling = Vec::with_capacity(batch_size * max_len);
         let mut token_type_ids = Vec::with_capacity(batch_size * max_len);
 
         for encoding in &encodings {
@@ -147,10 +148,12 @@ impl EmbeddingGenerator {
                 if i < ids.len() {
                     input_ids.push(ids[i] as i64);
                     attention_mask.push(mask[i] as i64);
+                    attention_mask_for_pooling.push(mask[i] as f32);
                     token_type_ids.push(0_i64);
                 } else {
                     input_ids.push(0_i64); // PAD token
                     attention_mask.push(0_i64);
+                    attention_mask_for_pooling.push(0.0f32);
                     token_type_ids.push(0_i64);
                 }
             }
@@ -253,27 +256,48 @@ impl EmbeddingGenerator {
             anyhow::anyhow!("Failed to create Array3: {}", e)
         })?;
 
-        eprintln!("✅ Array3 created, doing mean pooling...");
+        eprintln!("✅ Array3 created, doing mean pooling with attention mask...");
 
-        // Mean pooling over sequence dimension (axis 1)
+        // Verify that model output seq_len matches input max_len
+        if seq_len != max_len {
+            eprintln!("⚠️  WARNING: seq_len ({}) != max_len ({})!", seq_len, max_len);
+        }
+
+        // Mean pooling over sequence dimension (axis 1), weighted by attention mask
+        // This is the correct sentence-transformers approach: only average over real tokens
         let mut result = Vec::new();
         for i in 0..batch_size {
             let sequence = embeddings_array.slice(ndarray::s![i, .., ..]);
 
-            // Mean pooling: average across all tokens
+            // Get attention mask for this sequence (use max_len since that's how we built the mask)
+            let mask_start = i * max_len;
+            let mask_end = mask_start + max_len.min(seq_len); // Use min in case seq_len < max_len
+            let mask_slice = &attention_mask_for_pooling[mask_start..mask_end];
+
+            // Mean pooling: weighted sum by attention mask
             let mut pooled = vec![0.0f32; hidden_dim];
+            let mut mask_sum: f32 = 0.0;
+
             for token_idx in 0..seq_len {
-                for dim_idx in 0..hidden_dim {
-                    pooled[dim_idx] += sequence[[token_idx, dim_idx]];
+                let mask_val = mask_slice[token_idx];
+                if mask_val > 0.0 {
+                    for dim_idx in 0..hidden_dim {
+                        pooled[dim_idx] += sequence[[token_idx, dim_idx]] * mask_val;
+                    }
+                    mask_sum += mask_val;
                 }
             }
-            for val in pooled.iter_mut() {
-                *val /= seq_len as f32;
+
+            // Divide by sum of mask (number of real tokens)
+            if mask_sum > 0.0 {
+                for val in pooled.iter_mut() {
+                    *val /= mask_sum;
+                }
             }
 
-            // L2 normalization
+            // L2 normalization (required for cosine similarity)
             let norm: f32 = pooled.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let normalized: Vec<f32> = if norm > 0.0 {
+            let normalized: Vec<f32> = if norm > 1e-9 {
                 pooled.iter().map(|x| x / norm).collect()
             } else {
                 pooled
@@ -282,6 +306,13 @@ impl EmbeddingGenerator {
             result.push(normalized);
         }
 
+        // Debug: Verify embeddings are properly normalized
+        if !result.is_empty() {
+            let first_emb = &result[0];
+            let l2_norm: f32 = first_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+            eprintln!("   📊 First embedding L2 norm: {:.6} (should be ~1.0)", l2_norm);
+            eprintln!("   📊 First 5 values: {:?}", &first_emb[..5.min(first_emb.len())]);
+        }
         eprintln!("✅ Mean pooling complete, {} embeddings of dim {}", result.len(), result[0].len());
 
         Ok(result)

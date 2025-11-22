@@ -172,7 +172,7 @@ impl VectorSearchEngine {
     ///
     /// # Returns
     /// Vec of search results sorted by relevance
-    pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResult>> {
+    pub fn search(&self, query: &str, top_k: usize, ef_search: usize, min_score: f32) -> Result<Vec<SearchResult>> {
         println!("🔍 VectorSearchEngine::search() called with query: '{}'", query);
         println!("   Index contains {} vectors", self.index.len());
 
@@ -181,10 +181,18 @@ impl VectorSearchEngine {
             .context("Failed to generate query embedding")?;
         println!("   Query embedding generated: {} dims", query_embedding.len());
 
-        // Search HNSW index
-        let raw_results = self.index.search(&query_embedding, top_k, 200)
+        // Search HNSW index with model-specific ef_search
+        let raw_results = self.index.search(&query_embedding, top_k, ef_search)
             .context("HNSW search failed")?;
         println!("   HNSW returned {} raw results", raw_results.len());
+
+        // Debug: Show raw distances from HNSW
+        println!("   📊 Raw HNSW distances (top 5):");
+        for (i, (chunk_id, distance)) in raw_results.iter().take(5).enumerate() {
+            let score = 1.0 - (distance * distance / 2.0).min(1.0);
+            println!("      #{}: chunk_id={}, L2_dist={:.4}, score={:.2}%",
+                     i+1, chunk_id, distance, score * 100.0);
+        }
 
         // Fetch metadata from database
         let mut results = Vec::new();
@@ -196,12 +204,14 @@ impl VectorSearchEngine {
                     crate::database::queries::get_path_by_file_id(conn, chunk.file_id)
                 })?.unwrap_or_else(|| format!("Unknown file (id: {})", chunk.file_id));
 
-                // Convert distance to similarity score (0.0-1.0)
-                // L2 distance: lower is better, convert to similarity
-                let score = 1.0 / (1.0 + distance);
+                // Convert L2 distance to cosine similarity (for normalized vectors)
+                // For normalized vectors: cosine_sim = 1 - (distance² / 2)
+                // This gives much better scores: 0.0 (orthogonal) to 1.0 (identical)
+                let distance_squared = distance * distance;
+                let score = 1.0 - (distance_squared / 2.0).min(1.0); // Clamp to [0, 1]
 
-                // Only keep results with score > 0.3 (filter low-quality matches)
-                if score > 0.3 {
+                // Filter low-quality matches using model-specific min_score
+                if score > min_score {
                     results.push(SearchResult {
                         chunk_id,
                         file_id: chunk.file_id,
