@@ -153,10 +153,19 @@ pub struct AssistMeSource {
 pub enum QueryType {
     /// Recherche d'un fichier spécifique par nom
     FileSearch(String),
-    /// Question de suivi (référence explicite ou implicite au contexte)
-    Followup,
-    /// Nouvelle recherche indépendante
+    /// Question de suivi explicite (référence claire au contexte)
+    ExplicitFollowup,
+    /// Nouvelle recherche - sera déterminée par overlap après recherche
     NewSearch,
+}
+
+/// Résultat de l'analyse de contexte après recherche
+#[derive(Debug, Clone)]
+pub enum ContextDecision {
+    /// Nouvelle conversation - nouveaux documents trouvés
+    NewContext,
+    /// Continuation - mêmes documents, enrichir avec contexte précédent
+    ContinueContext,
 }
 
 // Mode d'affichage dans Assist Me
@@ -1467,51 +1476,28 @@ impl XFinderApp {
             }
         }
 
-        // 2. DÉTECTION DE QUESTION DE SUIVI
+        // 2. DÉTECTION DE QUESTION DE SUIVI EXPLICITE
+        // Seulement les références très claires aux documents précédents
+        // Les suivis implicites seront détectés par l'analyse d'overlap
         if has_context {
-            // Références explicites
             let has_explicit_ref =
-                query_lower.contains("le manuel")
-                || query_lower.contains("ce manuel")
-                || query_lower.contains("ce document")
+                query_lower.contains("ce document")
                 || query_lower.contains("cette source")
-                || query_lower.contains("le document")
-                || query_lower.contains("les documents")
+                || query_lower.contains("le document mentionné")
                 || query_lower.contains("celui-ci")
                 || query_lower.contains("celle-ci")
-                || query_lower.contains("précédemment")
-                || query_lower.contains("mentionné")
                 || query_lower.contains("tu as dit")
-                || query_lower.contains("en savoir plus")
-                || query_lower.contains("plus de détails");
+                || query_lower.contains("tu as mentionné")
+                || query_lower.contains("en savoir plus sur ce")
+                || query_lower.contains("plus de détails sur ce");
 
-            // Références implicites (question courte qui continue la discussion)
-            let has_implicit_ref =
-                (query_lower.starts_with("du coup")
-                || query_lower.starts_with("et ")
-                || query_lower.starts_with("donc ")
-                || query_lower.starts_with("alors ")
-                || query_lower.starts_with("c'est ")
-                || query_lower.starts_with("mais ")
-                || query_lower.starts_with("ok ")
-                || query_lower.starts_with("d'accord")
-                || query_lower.starts_with("comment ")
-                || query_lower.starts_with("pourquoi ")
-                || query_lower.starts_with("quand ")
-                || query_lower.starts_with("qui ")
-                || query_lower.starts_with("où ")
-                || query_lower.contains("ça veut dire")
-                || query_lower.contains("qu'est-ce que ça")
-                || query_lower.contains("c'est-à-dire"))
-                && word_count <= 15;
-
-            if has_explicit_ref || has_implicit_ref {
-                println!("🔄 Question de suivi détectée (explicit={}, implicit={})", has_explicit_ref, has_implicit_ref);
-                return QueryType::Followup;
+            if has_explicit_ref {
+                println!("🔄 Question de suivi EXPLICITE détectée");
+                return QueryType::ExplicitFollowup;
             }
         }
 
-        // 3. NOUVELLE RECHERCHE
+        // 3. NOUVELLE RECHERCHE (l'overlap déterminera si c'est une continuation)
         QueryType::NewSearch
     }
 
@@ -1534,6 +1520,51 @@ impl XFinderApp {
 
         // TODO: Chercher dans la DB si pas trouvé dans les sources précédentes
         Vec::new()
+    }
+
+    /// Calcule le pourcentage d'overlap entre les nouvelles sources et les précédentes
+    /// Retourne une décision: nouvelle conversation ou continuation
+    fn analyze_context_overlap(
+        new_sources: &[AssistMeSource],
+        previous_sources: &[AssistMeSource],
+    ) -> ContextDecision {
+        if previous_sources.is_empty() || new_sources.is_empty() {
+            println!("🆕 Pas de contexte précédent ou pas de nouvelles sources → Nouveau contexte");
+            return ContextDecision::NewContext;
+        }
+
+        // Collecter les noms de fichiers uniques (sans extension pour plus de flexibilité)
+        use std::collections::HashSet;
+
+        let previous_files: HashSet<String> = previous_sources.iter()
+            .map(|s| s.file_path.to_lowercase())
+            .collect();
+
+        let new_files: HashSet<String> = new_sources.iter()
+            .map(|s| s.file_path.to_lowercase())
+            .collect();
+
+        // Compter les fichiers en commun
+        let common_count = new_files.intersection(&previous_files).count();
+        let total_new = new_files.len();
+
+        let overlap_ratio = if total_new > 0 {
+            common_count as f32 / total_new as f32
+        } else {
+            0.0
+        };
+
+        println!("📊 Overlap analysis: {}/{} fichiers en commun ({:.0}%)",
+            common_count, total_new, overlap_ratio * 100.0);
+
+        // Seuil: si > 40% des nouveaux résultats sont dans les précédents → continuation
+        if overlap_ratio >= 0.4 {
+            println!("🔄 Continuation détectée (overlap >= 40%)");
+            ContextDecision::ContinueContext
+        } else {
+            println!("🆕 Nouvelle conversation détectée (overlap < 40%)");
+            ContextDecision::NewContext
+        }
     }
 
     /// Charge le contenu des top N fichiers sources avec allocation dynamique
@@ -1672,7 +1703,50 @@ impl XFinderApp {
 
                     // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
-                        // Analyser le type de requête avec la nouvelle logique intelligente
+                        // VALIDATION DE PERTINENCE : Vérifier si les sources sont vraiment pertinentes
+                        let best_score = sources.iter().map(|s| s.score).fold(0.0f32, f32::max);
+                        let pertinence_threshold = 0.40; // 40% minimum
+
+                        println!("📊 Meilleur score: {:.0}% (seuil: {:.0}%)", best_score * 100.0, pertinence_threshold * 100.0);
+
+                        // Si scores trop bas ET contexte précédent existe → réutiliser le contexte
+                        if best_score < pertinence_threshold && !self.last_context_docs.is_empty() {
+                            println!("⚠️ Scores trop bas - réutilisation du contexte précédent (suivi implicite)");
+                            self.assist_me_error = Some("ℹ️ Utilisation du contexte précédent".to_string());
+
+                            let context_docs = self.last_context_docs.clone();
+                            let display_sources = self.last_sources.clone();
+
+                            let response_text = if let Some(ref groq) = self.groq_client {
+                                let history: Vec<(String, String)> = self.chat_messages.iter()
+                                    .map(|msg| {
+                                        let role = match msg.role {
+                                            ChatRole::User => "user".to_string(),
+                                            ChatRole::Assistant => "assistant".to_string(),
+                                        };
+                                        (role, msg.content.clone())
+                                    })
+                                    .collect();
+
+                                match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
+                                    Ok(response) => response,
+                                    Err(e) => format!("Erreur: {}. Consultez les sources précédentes.", e),
+                                }
+                            } else {
+                                "Consultez les sources précédentes pour votre réponse.".to_string()
+                            };
+
+                            let assistant_msg = ChatMessage {
+                                role: ChatRole::Assistant,
+                                content: response_text,
+                                sources: display_sources,
+                                timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                            };
+                            self.chat_messages.push(assistant_msg);
+                            return; // Sortir de la fonction ici
+                        }
+
+                        // Analyser le type de requête
                         let query_type = Self::analyze_query(
                             &self.assist_me_query,
                             &self.last_sources,
@@ -1697,18 +1771,47 @@ impl XFinderApp {
                                     (new_docs, sources.clone())
                                 }
                             },
-                            QueryType::Followup => {
-                                // Question de suivi - réutiliser le contexte précédent
-                                println!("🔄 Réutilisation du contexte précédent");
+                            QueryType::ExplicitFollowup => {
+                                // Question de suivi explicite - réutiliser le contexte précédent
+                                println!("🔄 Suivi explicite - réutilisation du contexte précédent");
                                 (self.last_context_docs.clone(), self.last_sources.clone())
                             },
                             QueryType::NewSearch => {
-                                // Nouvelle recherche - charger les nouveaux documents
-                                let new_docs = Self::load_full_documents(&sources, 3, 1800);
-                                // Sauvegarder pour les prochaines questions de suivi
-                                self.last_context_docs = new_docs.clone();
-                                self.last_sources = sources.clone();
-                                (new_docs, sources.clone())
+                                // Analyser l'overlap pour décider automatiquement
+                                let context_decision = Self::analyze_context_overlap(&sources, &self.last_sources);
+
+                                match context_decision {
+                                    ContextDecision::ContinueContext => {
+                                        // Les résultats sont similaires → enrichir avec contexte précédent
+                                        println!("🔄 Continuation - enrichissement avec contexte précédent");
+
+                                        // Combiner nouveaux et anciens documents pour plus de contexte
+                                        let new_docs = Self::load_full_documents(&sources, 2, 1200);
+                                        let mut combined_docs = new_docs.clone();
+
+                                        // Ajouter les docs précédents non présents
+                                        for old_doc in &self.last_context_docs {
+                                            if !combined_docs.iter().any(|(name, _, _)| name == &old_doc.0) {
+                                                combined_docs.push(old_doc.clone());
+                                            }
+                                        }
+                                        // Limiter à 3 docs max
+                                        combined_docs.truncate(3);
+
+                                        // Mettre à jour les sources (garder les nouvelles)
+                                        self.last_context_docs = combined_docs.clone();
+                                        self.last_sources = sources.clone();
+                                        (combined_docs, sources.clone())
+                                    },
+                                    ContextDecision::NewContext => {
+                                        // Nouveaux résultats différents → nouvelle conversation
+                                        println!("🆕 Nouvelle conversation - nouveau contexte");
+                                        let new_docs = Self::load_full_documents(&sources, 3, 1800);
+                                        self.last_context_docs = new_docs.clone();
+                                        self.last_sources = sources.clone();
+                                        (new_docs, sources.clone())
+                                    }
+                                }
                             }
                         };
 
@@ -1755,17 +1858,17 @@ impl XFinderApp {
                                                 .join("\n")
                                         )
                                     } else if error_str.contains("429") || error_str.contains("Rate limit") || error_str.contains("Too Many") {
-                                        format!(
-                                            "⚠️ **Limite de requêtes atteinte** (erreur 429)\n\n\
-                                            Groq limite les requêtes sur le tier gratuit.\n\
-                                            Attendez quelques secondes et réessayez.\n\n\
-                                            **Sources trouvées:**\n{}\n\n\
-                                            _Consultez les sources ci-dessus en attendant._",
-                                            context_docs.iter()
-                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        )
+                                        // Ne pas créer de message ici, on va le gérer séparément
+                                        let rate_limit_msg = ChatMessage {
+                                            role: ChatRole::Assistant,
+                                            content: "⚠️ **Limite de requêtes atteinte** (erreur 429)\n\n\
+                                                Groq limite les requêtes gratuites. Attendez ~30 secondes et réessayez.\n\n\
+                                                💡 Conseil: Posez des questions plus espacées.".to_string(),
+                                            sources: Vec::new(), // Pas de sources pour éviter confusion
+                                            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                                        };
+                                        self.chat_messages.push(rate_limit_msg);
+                                        return; // Sortir ici
                                     } else {
                                         // Fallback générique
                                         let mut fallback = format!(

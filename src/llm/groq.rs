@@ -244,13 +244,15 @@ RÈGLES:
 DOCUMENTS DISPONIBLES:
 {}
 
-RÈGLES:
-1. Réponds en te basant sur les documents ci-dessus
+RÈGLES STRICTES:
+1. Réponds UNIQUEMENT avec les informations présentes dans les documents ci-dessus
 2. Cite tes sources entre crochets: [Source 1], [Source 2], etc.
-3. Sois concis mais informatif
-4. Si les documents contiennent des infos partielles, partage-les quand même
+3. Si l'information demandée N'EST PAS dans les documents, dis clairement: "Cette information n'apparaît pas dans les documents que j'ai consultés."
+4. NE FABRIQUE JAMAIS d'informations. Si tu ne trouves pas la réponse, dis-le.
 5. Réponds toujours en français
-6. Tu peux te référer aux échanges précédents pour comprendre le contexte"#,
+6. Tu peux te référer aux échanges précédents pour comprendre le contexte de la conversation
+
+IMPORTANT: Ne réponds que si les documents contiennent vraiment l'information. Mieux vaut dire "je ne trouve pas" que d'inventer."#,
             context
         );
 
