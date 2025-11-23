@@ -58,3 +58,5 @@ run.bat
 
 python-embed/
 python-embed.zip
+
+.claude/
