@@ -17,6 +17,28 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
 // ============================================================================
 
 fn render_chat_mode(ctx: &egui::Context, app: &mut XFinderApp) {
+    // Gérer le fichier à analyser depuis Recherche Classique
+    if let Some(file_path) = app.file_to_analyze.take() {
+        let filename = std::path::Path::new(&file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&file_path)
+            .to_string();
+
+        // Ajouter un message utilisateur
+        let user_msg = ChatMessage {
+            role: ChatRole::User,
+            content: format!("Analyse ce fichier: {}", filename),
+            sources: Vec::new(),
+            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+        };
+        app.chat_messages.push(user_msg);
+
+        // Définir la requête et lancer la recherche
+        app.assist_me_query = filename.clone();
+        app.perform_vector_search();
+    }
+
     egui::CentralPanel::default().show(ctx, |ui| {
         // Header avec bouton "Nouvelle Conversation"
         ui.horizontal(|ui| {

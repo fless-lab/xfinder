@@ -1099,29 +1099,26 @@ impl XFinderApp {
                                         crate::database::queries::get_file_id_by_path(conn, tantivy_path)
                                     }).ok().flatten();
 
+                                    let filename = std::path::Path::new(tantivy_path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Unknown")
+                                        .to_string();
+
                                     if let Some(file_id) = file_id {
                                         // Récupérer les chunks de ce fichier
                                         if let Ok(chunks) = db.with_conn(|conn| {
                                             crate::database::queries::get_chunks_by_file_id(conn, file_id)
                                         }) {
                                             if let Some(first_chunk) = chunks.first() {
-                                                let filename = std::path::Path::new(tantivy_path)
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("Unknown")
-                                                    .to_string();
-
                                                 let excerpt = if first_chunk.text.chars().count() > 200 {
                                                     format!("{}...", first_chunk.text.chars().take(200).collect::<String>())
                                                 } else {
                                                     first_chunk.text.clone()
                                                 };
 
-                                                // Score ÉLEVÉ car match de nom de fichier = très pertinent!
-                                                // Formule: semantic (0%) × 0.7 + tantivy (100%) × 0.3 = 0.30
-                                                // MAIS on boost à 0.65 car l'user cherche probablement ce fichier par son nom
                                                 let tantivy_only_score = 0.65;
-                                                println!("➕ Adding Tantivy-only file: {} (score: {:.0}%)", filename, tantivy_only_score * 100.0);
+                                                println!("➕ Adding Tantivy-only file (with chunks): {} (score: {:.0}%)", filename, tantivy_only_score * 100.0);
                                                 sources.push(AssistMeSource {
                                                     file_path: tantivy_path.clone(),
                                                     filename,
@@ -1132,7 +1129,16 @@ impl XFinderApp {
                                             }
                                         }
                                     } else {
-                                        println!("⚠️ File not found in DB: {}", tantivy_path);
+                                        // Fichier pas dans la DB sémantique mais trouvé par Tantivy
+                                        // On l'ajoute quand même avec un excerpt générique
+                                        println!("➕ Adding Tantivy-only file (no chunks): {} (score: 65%)", filename);
+                                        sources.push(AssistMeSource {
+                                            file_path: tantivy_path.clone(),
+                                            filename,
+                                            excerpt: format!("📁 Fichier trouvé par nom: {}", tantivy_path),
+                                            score: 0.65,
+                                            chunk_index: 0,
+                                        });
                                     }
                                 }
                             }

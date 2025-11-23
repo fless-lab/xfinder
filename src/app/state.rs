@@ -116,7 +116,10 @@ pub struct XFinderApp {
     
     // Contrôle explicite de conversation (user décide quand nouvelle conv)
     pub assist_me_force_new_conversation: bool,
-    
+
+    // Fichier à analyser depuis Recherche Classique → Assist Me
+    pub file_to_analyze: Option<String>,
+
     // Groq LLM client for RAG responses
     pub(crate) groq_client: Option<GroqClient>,
     
@@ -237,6 +240,8 @@ impl Default for XFinderApp {
             last_sources: Vec::new(),
             // Contrôle explicite de conversation
             assist_me_force_new_conversation: false,
+            // Fichier à analyser depuis Recherche Classique
+            file_to_analyze: None,
             // Groq LLM client (loaded from config/groq.toml)
             groq_client: GroqConfig::load()
                 .map(|config| GroqClient::from_config(&config))

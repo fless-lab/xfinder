@@ -439,6 +439,21 @@ pub fn render_main_ui(ctx: &egui::Context, app: &mut XFinderApp) {
                                     // Copier le chemin dans le presse-papiers
                                     ui.output_mut(|o| o.copied_text = result.path.clone());
                                 }
+
+                                ui.separator();
+
+                                // Bouton pour analyser avec Assist Me (IA)
+                                if ui.button("🤖 Analyser").on_hover_text("Analyser ce fichier avec l'IA").clicked() {
+                                    // Stocker le fichier à analyser
+                                    app.file_to_analyze = Some(result.path.clone());
+                                    // Basculer vers Assist Me
+                                    app.current_mode = crate::app::AppMode::AssistMe;
+                                    // Forcer une nouvelle conversation
+                                    app.assist_me_force_new_conversation = true;
+                                    app.chat_messages.clear();
+                                    // Pré-remplir la question
+                                    app.chat_input = format!("Résume le contenu de ce fichier: {}", result.filename);
+                                }
                             });
                         });
                     });
