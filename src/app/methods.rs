@@ -1146,10 +1146,16 @@ impl XFinderApp {
                     }
 
                     // Re-trier par score décroissant après boost
-                    sources.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                    // IMPORTANT: En cas de score égal, trier par nom de fichier pour stabilité (évite clignotement)
+                    sources.sort_by(|a, b| {
+                        match b.score.partial_cmp(&a.score) {
+                            Some(std::cmp::Ordering::Equal) | None => a.filename.cmp(&b.filename),
+                            Some(ord) => ord,
+                        }
+                    });
 
-                    // Limiter aux top_k
-                    sources.truncate(top_k);
+                    // Limiter aux 5 sources max (suffisant pour répondre, évite surcharge UI)
+                    sources.truncate(5);
 
                     println!("✅ Final hybrid results: {} sources", sources.len());
 

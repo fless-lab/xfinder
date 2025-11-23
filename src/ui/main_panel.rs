@@ -448,9 +448,12 @@ pub fn render_main_ui(ctx: &egui::Context, app: &mut XFinderApp) {
                                     app.file_to_analyze = Some(result.path.clone());
                                     // Basculer vers Assist Me
                                     app.current_mode = crate::app::AppMode::AssistMe;
-                                    // Forcer une nouvelle conversation
+                                    // Forcer une nouvelle conversation ET nettoyer le contexte précédent
                                     app.assist_me_force_new_conversation = true;
                                     app.chat_messages.clear();
+                                    app.last_context_docs.clear();  // ← Nettoyer contexte
+                                    app.last_sources.clear();       // ← Nettoyer sources
+                                    app.assist_me_results.clear();  // ← Nettoyer résultats
                                     // Pré-remplir la question
                                     app.chat_input = format!("Résume le contenu de ce fichier: {}", result.filename);
                                 }
