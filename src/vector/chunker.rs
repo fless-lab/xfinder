@@ -20,11 +20,11 @@ pub struct ChunkConfig {
 impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
-            // 200 words ≈ 250-300 tokens, good for sentence-transformers
-            // Aligns with research: 256-512 tokens optimal for factoid queries
-            chunk_size: 200,
+            // 128 words ≈ 160-200 tokens for more granular semantic search
+            // Smaller chunks = more precise retrieval + more candidates
+            chunk_size: 128,
             overlap_sentences: 1,  // 1 sentence overlap for context continuity
-            min_chunk_size: 30,
+            min_chunk_size: 25,    // Réduit aussi le minimum
         }
     }
 }

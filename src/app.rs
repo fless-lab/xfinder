@@ -1321,7 +1321,7 @@ impl XFinderApp {
         // via un channel si nécessaire
     }
 
-    /// Effectue une recherche vectorielle (Assist Me)
+    /// Effectue une recherche vectorielle (Assist Me) avec Tantivy en parallèle
     pub fn perform_vector_search(&mut self) {
         println!("🔎 perform_vector_search() called with query: '{}'", self.assist_me_query);
 
@@ -1338,9 +1338,36 @@ impl XFinderApp {
             return;
         }
 
-        println!("   ✅ Starting vector search...");
+        println!("   ✅ Starting hybrid search (semantic + keyword)...");
         self.assist_me_loading = true;
         self.assist_me_results.clear();
+
+        // 1. EXTRACTION DES MOTS-CLÉS pour Tantivy
+        let keywords = Self::extract_keywords(&self.assist_me_query);
+
+        // 2. RECHERCHE TANTIVY (synchrone, très rapide <10ms)
+        // Trouve les fichiers par nom/chemin correspondant aux mots-clés
+        let mut tantivy_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let Some(ref search_index) = self.search_index {
+            for keyword in &keywords {
+                let options = SearchOptions {
+                    search_in_filename: true,
+                    search_in_path: true,
+                    fuzzy_search: keyword.len() >= 4, // Fuzzy pour mots de 4+ lettres
+                    fuzzy_distance: 1,
+                    ..Default::default()
+                };
+
+                if let Ok(results) = search_index.search(keyword, 20, options) {
+                    for result in results {
+                        println!("📂 Tantivy found: {} (keyword: {})", result.filename, keyword);
+                        tantivy_files.insert(result.path.to_lowercase());
+                    }
+                }
+            }
+            println!("📂 Tantivy found {} unique files for keywords {:?}", tantivy_files.len(), keywords);
+        }
 
         let query = self.assist_me_query.clone();
         let vector_engine = self.vector_engine.as_ref().unwrap().clone();
@@ -1354,14 +1381,14 @@ impl XFinderApp {
         let (tx, rx) = unbounded::<Vec<AssistMeSource>>();
         self.search_results_rx = Some(rx);
 
-        // Lancer la recherche dans un thread séparé
+        // 3. LANCER LA RECHERCHE SÉMANTIQUE dans un thread séparé
         std::thread::spawn(move || {
             println!("🔍 Searching for: '{}' (top_k={}, ef_search={}, min_score={}, fuzzy={})",
                      query, top_k, ef_search, min_score, fuzzy_enabled);
 
             match vector_engine.lock().unwrap().search(&query, top_k, ef_search, min_score, fuzzy_enabled) {
                 Ok(results) => {
-                    println!("✅ Found {} results", results.len());
+                    println!("✅ Semantic search found {} results", results.len());
 
                     let mut sources = Vec::new();
 
@@ -1403,14 +1430,98 @@ impl XFinderApp {
                             }
                         };
 
+                        // 4. BOOST: Si le fichier a été trouvé par Tantivy → boost le score
+                        let file_path_lower = file_path.to_lowercase();
+                        let tantivy_boost = if tantivy_files.contains(&file_path_lower) {
+                            println!("⬆️ Boosting {} (found by Tantivy)", filename);
+                            0.15 // +15% de score pour les fichiers trouvés par Tantivy
+                        } else {
+                            0.0
+                        };
+
+                        let final_score = (result.score + tantivy_boost).min(1.0);
+
                         sources.push(AssistMeSource {
                             file_path,
                             filename,
                             excerpt,
-                            score: result.score,
+                            score: final_score,
                             chunk_index: (result.chunk_id % 1_000_000) as usize,
                         });
                     }
+
+                    // 5. TOUJOURS ajouter les fichiers Tantivy qui ne sont pas dans les résultats sémantiques
+                    // Cela garantit que les fichiers avec noms pertinents sont inclus
+                    if !tantivy_files.is_empty() {
+                        println!("📂 Vérification de {} fichiers Tantivy...", tantivy_files.len());
+
+                        // Fichiers déjà présents (normaliser les paths)
+                        let present_files: std::collections::HashSet<String> = sources.iter()
+                            .map(|s| s.file_path.to_lowercase().replace('\\', "/"))
+                            .collect();
+
+                        // Chercher les chunks des fichiers Tantivy non présents
+                        for tantivy_path in &tantivy_files {
+                            let normalized_tantivy = tantivy_path.replace('\\', "/");
+
+                            // Vérifier si ce fichier n'est pas déjà dans les résultats
+                            let already_present = present_files.iter()
+                                .any(|p| p.contains(&normalized_tantivy) || normalized_tantivy.contains(p));
+
+                            if !already_present {
+                                println!("📂 Tantivy file not in semantic results: {}", tantivy_path);
+
+                                // Récupérer le file_id depuis la DB (essayer plusieurs variantes de path)
+                                if let Some(ref db) = database {
+                                    // Essayer le path original
+                                    let file_id = db.with_conn(|conn| {
+                                        crate::database::queries::get_file_id_by_path(conn, tantivy_path)
+                                    }).ok().flatten();
+
+                                    if let Some(file_id) = file_id {
+                                        // Récupérer les chunks de ce fichier
+                                        if let Ok(chunks) = db.with_conn(|conn| {
+                                            crate::database::queries::get_chunks_by_file_id(conn, file_id)
+                                        }) {
+                                            if let Some(first_chunk) = chunks.first() {
+                                                let filename = std::path::Path::new(tantivy_path)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("Unknown")
+                                                    .to_string();
+
+                                                let excerpt = if first_chunk.text.chars().count() > 200 {
+                                                    format!("{}...", first_chunk.text.chars().take(200).collect::<String>())
+                                                } else {
+                                                    first_chunk.text.clone()
+                                                };
+
+                                                // Score plus élevé car c'est un match de nom de fichier!
+                                                println!("➕ Adding Tantivy keyword-match file: {} (score: 0.50)", filename);
+                                                sources.push(AssistMeSource {
+                                                    file_path: tantivy_path.clone(),
+                                                    filename,
+                                                    excerpt,
+                                                    score: 0.50, // Score plus élevé pour keyword match
+                                                    chunk_index: 0,
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        println!("⚠️ File not found in DB: {}", tantivy_path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Re-trier par score décroissant après boost
+                    sources.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+                    // Limiter aux top_k
+                    sources.truncate(top_k);
+
+                    println!("✅ Final hybrid results: {} sources", sources.len());
 
                     // Envoyer les résultats au thread UI
                     if let Err(e) = tx.send(sources) {
@@ -1520,6 +1631,140 @@ impl XFinderApp {
 
         // TODO: Chercher dans la DB si pas trouvé dans les sources précédentes
         Vec::new()
+    }
+
+    /// Formate les erreurs Groq de manière user-friendly
+    fn format_groq_error(error_str: &str) -> String {
+        if error_str.contains("429") || error_str.contains("Rate limit") || error_str.contains("Too Many") {
+            "⚠️ **Limite de requêtes atteinte**\n\nGroq limite les requêtes gratuites.\nAttendez ~30 secondes et réessayez.".to_string()
+        } else if error_str.contains("403") || error_str.contains("Access denied") {
+            "⚠️ **Connexion bloquée**\n\nVérifiez votre connexion réseau ou VPN.".to_string()
+        } else if error_str.contains("413") || error_str.contains("Payload") {
+            "⚠️ **Requête trop longue**\n\nEssayez une question plus courte.".to_string()
+        } else {
+            format!("⚠️ Erreur de connexion: {}", error_str.chars().take(100).collect::<String>())
+        }
+    }
+
+    /// Extrait les mots-clés significatifs d'une requête utilisateur
+    /// Utilisé pour la recherche Tantivy parallèle (noms de fichiers)
+    fn extract_keywords(query: &str) -> Vec<String> {
+        // Stop words français + anglais à ignorer
+        let stop_words: std::collections::HashSet<&str> = [
+            // Français
+            "le", "la", "les", "un", "une", "des", "de", "du", "au", "aux",
+            "ce", "cette", "ces", "mon", "ma", "mes", "ton", "ta", "tes",
+            "son", "sa", "ses", "notre", "nos", "votre", "vos", "leur", "leurs",
+            "je", "tu", "il", "elle", "nous", "vous", "ils", "elles", "on",
+            "qui", "que", "quoi", "dont", "où", "comment", "pourquoi", "quand",
+            "est", "sont", "suis", "es", "sommes", "êtes", "était", "être",
+            "as", "avons", "avez", "ont", "avoir", "eu", "été",
+            // NOTE: "ai" retiré car c'est aussi un terme technique (AI = Intelligence Artificielle)
+            "faire", "fait", "fais", "font", "fera", "ferait",
+            "pouvoir", "peut", "peux", "peuvent", "pouvez", "pourrait",
+            "vouloir", "veut", "veux", "veulent", "voulez", "voudrait",
+            "devoir", "doit", "dois", "doivent", "devez", "devrait",
+            "savoir", "sait", "sais", "savent", "savez",
+            "aller", "va", "vais", "vont", "allez", "allait",
+            "et", "ou", "mais", "donc", "car", "ni", "or",
+            "dans", "sur", "sous", "avec", "sans", "pour", "par", "en", "vers",
+            "ici", "là", "tout", "tous", "toute", "toutes", "très", "plus", "moins",
+            "bien", "mal", "aussi", "encore", "déjà", "jamais", "toujours",
+            "oui", "non", "si", "ne", "pas", "rien", "personne", "quelque",
+            "autre", "même", "tel", "quel", "quelle", "quels", "quelles",
+            "moi", "toi", "lui", "eux", "y", "se", "me", "te",
+            // Questions/demandes
+            "parle", "parler", "dis", "dire", "raconte", "explique", "expliquer",
+            "donne", "donner", "montre", "montrer", "trouve", "trouver",
+            "cherche", "chercher", "regarde", "regarder",
+            "peux", "pourrais", "voudrais", "aimerais",
+            "ça", "cela", "ceci",
+            // Anglais courant
+            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+            "have", "has", "had", "do", "does", "did", "will", "would", "could", "should",
+            "can", "may", "might", "must", "shall",
+            "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them",
+            "my", "your", "his", "its", "our", "their",
+            "this", "that", "these", "those",
+            "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+            "and", "or", "but", "if", "because", "as", "until", "while",
+            "of", "at", "by", "for", "with", "about", "against", "between", "into",
+            "through", "during", "before", "after", "above", "below", "to", "from",
+            "up", "down", "in", "out", "on", "off", "over", "under",
+            "again", "further", "then", "once", "here", "there", "all", "each",
+            "few", "more", "most", "other", "some", "such", "no", "not", "only",
+            "own", "same", "so", "than", "too", "very", "just", "also",
+            "know", "tell", "say", "said", "talk", "speak",
+            // Termes génériques de recherche
+            "document", "documents", "fichier", "fichiers", "file", "files",
+            "information", "informations", "info", "infos",
+            "sujet", "propos", "concernant", "relatif", "lié",
+            "y'a", "til", "ya", "il",
+            "referencer", "référencer", "reference", "réference",
+        ].iter().cloned().collect();
+
+        // Extraire les mots significatifs
+        let words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .filter(|w| {
+                let w = w.trim();
+                // Garder les mots de 2+ caractères qui ne sont pas des stop words
+                w.len() >= 2 && !stop_words.contains(w)
+            })
+            .map(|s| s.to_string())
+            .collect();
+
+        // Générer automatiquement des bigrams (termes composés de 2 mots consécutifs)
+        // Exemple: "machine learning algorithm" → ["machine_learning", "learning_algorithm"]
+        let mut keywords = words.clone();
+
+        // Créer des bigrams à partir des mots significatifs extraits
+        if words.len() >= 2 {
+            for window in words.windows(2) {
+                let w1 = &window[0];
+                let w2 = &window[1];
+
+                // Générer différentes formes du bigram
+                keywords.push(format!("{}{}", w1, w2));      // machinelearning
+                keywords.push(format!("{}_{}", w1, w2));     // machine_learning
+                keywords.push(format!("{}-{}", w1, w2));     // machine-learning
+            }
+        }
+
+        // Aussi chercher des mots adjacents dans la query originale (pas juste les mots extraits)
+        // Pour capturer des patterns comme "edge ai" même si "ai" est court
+        let query_lower = query.to_lowercase();
+        let query_words: Vec<&str> = query_lower
+            .split_whitespace()
+            .filter(|w| w.len() >= 2)
+            .collect();
+
+        if query_words.len() >= 2 {
+            for window in query_words.windows(2) {
+                let w1 = window[0].trim_matches(|c: char| !c.is_alphanumeric());
+                let w2 = window[1].trim_matches(|c: char| !c.is_alphanumeric());
+
+                // Ne garder que si au moins un des deux n'est pas un stop word
+                if !stop_words.contains(w1) || !stop_words.contains(w2) {
+                    if w1.len() >= 2 && w2.len() >= 2 {
+                        keywords.push(format!("{}{}", w1, w2));
+                        keywords.push(format!("{}_{}", w1, w2));
+                        keywords.push(format!("{}-{}", w1, w2));
+                    }
+                }
+            }
+        }
+
+        // Dédupliquer et trier par longueur (plus longs = plus spécifiques)
+        let mut unique: Vec<String> = keywords.into_iter().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        unique.sort_by(|a, b| b.len().cmp(&a.len()));
+
+        // Limiter à 5 mots-clés max
+        unique.truncate(5);
+
+        println!("🔑 Keywords extracted: {:?}", unique);
+        unique
     }
 
     /// Calcule le pourcentage d'overlap entre les nouvelles sources et les précédentes
@@ -1671,7 +1916,7 @@ impl XFinderApp {
 
                             match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
                                 Ok(response) => response,
-                                Err(e) => format!("Erreur LLM: {}. Consultez les sources précédentes.", e),
+                                Err(e) => Self::format_groq_error(&e.to_string()),
                             }
                         } else {
                             "Je n'ai pas trouvé de nouveaux documents mais vous pouvez consulter les sources précédentes.".to_string()
@@ -1730,7 +1975,7 @@ impl XFinderApp {
 
                                 match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
                                     Ok(response) => response,
-                                    Err(e) => format!("Erreur: {}. Consultez les sources précédentes.", e),
+                                    Err(e) => Self::format_groq_error(&e.to_string()),
                                 }
                             } else {
                                 "Consultez les sources précédentes pour votre réponse.".to_string()
@@ -1834,53 +2079,20 @@ impl XFinderApp {
                                     let error_str = e.to_string();
                                     eprintln!("⚠️ Erreur Groq: {}", error_str);
 
-                                    // Générer un message d'erreur contextuel
-                                    if error_str.contains("403") || error_str.contains("Access denied") {
-                                        format!(
-                                            "⚠️ **Connexion à Groq bloquée** (erreur 403)\n\n\
-                                            Vérifiez votre connexion réseau:\n\
-                                            • Désactivez votre VPN/proxy si actif\n\
-                                            • Vérifiez que api.groq.com est accessible\n\
-                                            • Vérifiez votre clé API dans config/groq.toml\n\n\
-                                            **Sources trouvées:**\n{}",
-                                            context_docs.iter()
-                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        )
-                                    } else if error_str.contains("413") || error_str.contains("Payload") {
-                                        format!(
-                                            "⚠️ **Requête trop longue** pour Groq\n\n\
-                                            **Sources trouvées:**\n{}",
-                                            context_docs.iter()
-                                                .map(|(f, _, s)| format!("• {} ({:.0}%)", f, s * 100.0))
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        )
-                                    } else if error_str.contains("429") || error_str.contains("Rate limit") || error_str.contains("Too Many") {
-                                        // Ne pas créer de message ici, on va le gérer séparément
+                                    // Cas spécial 429: message sans sources pour éviter confusion
+                                    if error_str.contains("429") || error_str.contains("Rate limit") || error_str.contains("Too Many") {
                                         let rate_limit_msg = ChatMessage {
                                             role: ChatRole::Assistant,
-                                            content: "⚠️ **Limite de requêtes atteinte** (erreur 429)\n\n\
-                                                Groq limite les requêtes gratuites. Attendez ~30 secondes et réessayez.\n\n\
-                                                💡 Conseil: Posez des questions plus espacées.".to_string(),
-                                            sources: Vec::new(), // Pas de sources pour éviter confusion
+                                            content: Self::format_groq_error(&error_str),
+                                            sources: Vec::new(),
                                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
                                         };
                                         self.chat_messages.push(rate_limit_msg);
-                                        return; // Sortir ici
-                                    } else {
-                                        // Fallback générique
-                                        let mut fallback = format!(
-                                            "J'ai trouvé {} document(s) qui pourraient répondre à votre question:\n\n",
-                                            context_docs.len()
-                                        );
-                                        for (filename, _, score) in context_docs.iter() {
-                                            fallback.push_str(&format!("• **{}** (pertinence: {:.0}%)\n", filename, score * 100.0));
-                                        }
-                                        fallback.push_str("\n_Consultez les sources ci-dessous pour plus de détails._");
-                                        fallback
+                                        return;
                                     }
+
+                                    // Autres erreurs: utiliser le formateur
+                                    Self::format_groq_error(&error_str)
                                 }
                             }
                         } else {

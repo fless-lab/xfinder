@@ -519,6 +519,20 @@ pub fn get_chunk_by_id(conn: &Connection, chunk_id: i64) -> Result<Option<Semant
     }
 }
 
+/// Récupère le file_id d'un fichier par son chemin
+pub fn get_file_id_by_path(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM files WHERE LOWER(path) = LOWER(?1)"
+    )?;
+
+    let mut rows = stmt.query(params![path])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Récupère tous les chunks d'un fichier
 pub fn get_chunks_by_file_id(conn: &Connection, file_id: i64) -> Result<Vec<SemanticChunkRecord>> {
     let mut stmt = conn.prepare_cached(
