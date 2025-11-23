@@ -218,6 +218,77 @@ RÈGLES:
         self.generate_rag_response_stream(question, context_chunks, |_| {})
     }
 
+    /// Extrait des mots-clés de recherche à partir d'une requête utilisateur
+    /// Utilisé pour enrichir les recherches quand aucun résultat n'est trouvé
+    pub fn extract_search_keywords(&self, query: &str) -> Result<Vec<String>> {
+        let system_prompt = r#"Tu es un assistant spécialisé dans l'extraction de mots-clés pour la recherche documentaire.
+
+TÂCHE: Extraire les mots-clés de recherche les plus pertinents de la requête utilisateur.
+
+RÈGLES:
+1. Génère 3 à 6 mots-clés maximum
+2. Inclus des synonymes et termes connexes si pertinent
+3. Inclus des variantes (avec tirets, underscores, collés)
+4. Pense aux noms de fichiers possibles
+5. Réponds UNIQUEMENT avec les mots-clés séparés par des virgules
+6. Pas d'explication, juste les mots-clés
+
+EXEMPLES:
+- "Qu'est-ce que le machine learning ?" → machine learning, machine_learning, ML, apprentissage automatique, deep learning
+- "Parle moi de l'architecture cloud" → cloud, architecture cloud, cloud_architecture, AWS, Azure, infrastructure
+- "Je cherche des infos sur Python" → python, programmation python, python3, script python"#;
+
+        let request = ChatRequest {
+            model: self.model.clone(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: system_prompt.to_string(),
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: format!("Extrais les mots-clés de: \"{}\"", query),
+                },
+            ],
+            max_tokens: 150, // Court, juste pour les keywords
+            temperature: 0.1, // Très déterministe
+            stream: false,
+        };
+
+        let response = self
+            .client
+            .post(GROQ_API_URL)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Content-Type", "application/json")
+            .json(&request)
+            .send()
+            .context("Erreur connexion Groq API")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let error_text = response.text().unwrap_or_default();
+            anyhow::bail!("Groq API error {}: {}", status, error_text);
+        }
+
+        let response_text = response.text().context("Erreur lecture réponse")?;
+        let parsed: serde_json::Value = serde_json::from_str(&response_text)
+            .context("Erreur parsing JSON")?;
+
+        if let Some(content) = parsed["choices"][0]["message"]["content"].as_str() {
+            // Parser les mots-clés (séparés par virgules)
+            let keywords: Vec<String> = content
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty() && s.len() >= 2)
+                .collect();
+
+            println!("🤖 Groq extracted keywords: {:?}", keywords);
+            Ok(keywords)
+        } else {
+            anyhow::bail!("Format de réponse inattendu")
+        }
+    }
+
     /// Génère une réponse RAG avec historique de conversation
     /// Permet les questions de suivi naturelles
     pub fn generate_rag_response_with_history(

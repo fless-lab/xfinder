@@ -254,7 +254,10 @@ pub struct XFinderApp {
     pub assist_me_query: String,           // Question en langage naturel
     pub assist_me_results: Vec<AssistMeSource>,  // Sources trouvées avec scores
     pub assist_me_loading: bool,           // Recherche sémantique en cours
+    pub assist_me_enriching: bool,         // Enrichissement Groq en cours
+    pub assist_me_retry_count: u8,         // Nombre de tentatives
     search_results_rx: Option<Receiver<Vec<AssistMeSource>>>,  // Channel pour résultats
+    enrichment_rx: Option<Receiver<Vec<String>>>,              // Channel pour keywords Groq
     // Vector search engine (Assist Me backend)
     vector_engine: Option<Arc<Mutex<VectorSearchEngine>>>,
     pub vector_indexing_in_progress: Arc<AtomicBool>,
@@ -272,8 +275,10 @@ pub struct XFinderApp {
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
     // Dernières sources pour questions de suivi
-    last_context_docs: Vec<(String, String, f32)>,
-    last_sources: Vec<AssistMeSource>,
+    pub last_context_docs: Vec<(String, String, f32)>,
+    pub last_sources: Vec<AssistMeSource>,
+    // Contrôle explicite de conversation (user décide quand nouvelle conv)
+    pub assist_me_force_new_conversation: bool,
     // Groq LLM client for RAG responses
     groq_client: Option<GroqClient>,
     // System integration
@@ -377,7 +382,10 @@ impl Default for XFinderApp {
             assist_me_query: String::new(),
             assist_me_results: Vec::new(),
             assist_me_loading: false,
+            assist_me_enriching: false,
+            assist_me_retry_count: 0,
             search_results_rx: None,
+            enrichment_rx: None,
             // Vector search (lazy loaded si Assist Me activé)
             vector_engine: None,
             vector_indexing_in_progress: Arc::new(AtomicBool::new(false)),
@@ -397,6 +405,8 @@ impl Default for XFinderApp {
             // Dernières sources pour questions de suivi
             last_context_docs: Vec::new(),
             last_sources: Vec::new(),
+            // Contrôle explicite de conversation
+            assist_me_force_new_conversation: false,
             // Groq LLM client (loaded from config/groq.toml)
             groq_client: GroqConfig::load()
                 .map(|config| GroqClient::from_config(&config))
@@ -1325,6 +1335,10 @@ impl XFinderApp {
     pub fn perform_vector_search(&mut self) {
         println!("🔎 perform_vector_search() called with query: '{}'", self.assist_me_query);
 
+        // Reset retry count pour une nouvelle recherche utilisateur
+        self.assist_me_retry_count = 0;
+        self.assist_me_enriching = false;
+
         // Vérifier qu'il y a une query
         if self.assist_me_query.trim().is_empty() {
             println!("   ⚠️ Query is empty, aborting");
@@ -1894,10 +1908,38 @@ impl XFinderApp {
                 self.search_results_rx = None; // Fermer le channel
 
                 if self.assist_me_results.is_empty() {
-                    // Si aucun résultat trouvé, essayer de réutiliser les sources précédentes
-                    // (l'utilisateur pose probablement une question de suivi implicite)
+                    // ÉTAPE 1: Si pas encore enrichi et on a Groq → lancer enrichissement
+                    if self.assist_me_retry_count == 0 && self.groq_client.is_some() {
+                        println!("🤖 0 résultats → Lancement enrichissement Groq...");
+                        self.assist_me_error = Some("🔄 Enrichissement de la requête...".to_string());
+                        self.assist_me_enriching = true;
+                        self.assist_me_loading = true; // Garder le loading
+                        self.assist_me_retry_count = 1;
+
+                        // Lancer l'enrichissement en background
+                        let query = self.assist_me_query.clone();
+                        let groq = self.groq_client.clone().unwrap();
+                        let (tx, rx) = unbounded::<Vec<String>>();
+                        self.enrichment_rx = Some(rx);
+
+                        std::thread::spawn(move || {
+                            match groq.extract_search_keywords(&query) {
+                                Ok(keywords) => {
+                                    println!("🤖 Groq enrichment success: {:?}", keywords);
+                                    let _ = tx.send(keywords);
+                                }
+                                Err(e) => {
+                                    eprintln!("❌ Groq enrichment error: {}", e);
+                                    let _ = tx.send(Vec::new());
+                                }
+                            }
+                        });
+                        return; // Attendre l'enrichissement
+                    }
+
+                    // ÉTAPE 2: Après enrichissement ou si pas de Groq → fallback
                     if self.assist_me_view_mode == AssistMeViewMode::Chat && !self.last_context_docs.is_empty() {
-                        println!("🔄 Aucun résultat - réutilisation des sources précédentes (suivi implicite)");
+                        println!("🔄 Aucun résultat après enrichissement - réutilisation contexte précédent");
                         self.assist_me_error = Some("ℹ️ Utilisation du contexte précédent".to_string());
 
                         let context_docs = self.last_context_docs.clone();
@@ -1932,7 +1974,6 @@ impl XFinderApp {
                     } else {
                         self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
 
-                        // Pas de contexte précédent
                         if self.assist_me_view_mode == AssistMeViewMode::Chat {
                             let assistant_msg = ChatMessage {
                                 role: ChatRole::Assistant,
@@ -1943,121 +1984,86 @@ impl XFinderApp {
                             self.chat_messages.push(assistant_msg);
                         }
                     }
+
+                    // Reset retry count pour la prochaine recherche
+                    self.assist_me_retry_count = 0;
                 } else {
                     self.assist_me_error = Some(format!("✅ {} sources trouvées", self.assist_me_results.len()));
 
                     // En mode Chat, générer une réponse avec Groq LLM
                     if self.assist_me_view_mode == AssistMeViewMode::Chat {
-                        // VALIDATION DE PERTINENCE : Vérifier si les sources sont vraiment pertinentes
-                        let best_score = sources.iter().map(|s| s.score).fold(0.0f32, f32::max);
-                        let pertinence_threshold = 0.40; // 40% minimum
+                        // =================================================================
+                        // LOGIQUE SIMPLIFIÉE - L'utilisateur contrôle via bouton "Nouvelle Conv"
+                        // =================================================================
+                        // - Par défaut: TOUJOURS continuer (fusionner nouveau + ancien contexte)
+                        // - Nouvelle conv: UNIQUEMENT si user clique le bouton
+                        // =================================================================
 
-                        println!("📊 Meilleur score: {:.0}% (seuil: {:.0}%)", best_score * 100.0, pertinence_threshold * 100.0);
+                        let (context_docs, display_sources) = if self.assist_me_force_new_conversation {
+                            // 🆕 NOUVELLE CONVERSATION - user a cliqué le bouton
+                            println!("🆕 Nouvelle conversation forcée par l'utilisateur");
 
-                        // Si scores trop bas ET contexte précédent existe → réutiliser le contexte
-                        if best_score < pertinence_threshold && !self.last_context_docs.is_empty() {
-                            println!("⚠️ Scores trop bas - réutilisation du contexte précédent (suivi implicite)");
-                            self.assist_me_error = Some("ℹ️ Utilisation du contexte précédent".to_string());
+                            // Reset le flag
+                            self.assist_me_force_new_conversation = false;
 
-                            let context_docs = self.last_context_docs.clone();
-                            let display_sources = self.last_sources.clone();
+                            // Clear l'ancien contexte
+                            self.last_context_docs.clear();
+                            self.last_sources.clear();
 
-                            let response_text = if let Some(ref groq) = self.groq_client {
-                                let history: Vec<(String, String)> = self.chat_messages.iter()
-                                    .map(|msg| {
-                                        let role = match msg.role {
-                                            ChatRole::User => "user".to_string(),
-                                            ChatRole::Assistant => "assistant".to_string(),
-                                        };
-                                        (role, msg.content.clone())
-                                    })
-                                    .collect();
+                            // Charger les nouveaux documents
+                            let new_docs = Self::load_full_documents(&sources, 3, 1800);
+                            self.last_context_docs = new_docs.clone();
+                            self.last_sources = sources.clone();
 
-                                match groq.generate_rag_response_with_history(&self.assist_me_query, &context_docs, &history) {
-                                    Ok(response) => response,
-                                    Err(e) => Self::format_groq_error(&e.to_string()),
-                                }
-                            } else {
-                                "Consultez les sources précédentes pour votre réponse.".to_string()
-                            };
+                            self.assist_me_error = Some("🆕 Nouvelle conversation démarrée".to_string());
+                            (new_docs, sources.clone())
 
-                            let assistant_msg = ChatMessage {
-                                role: ChatRole::Assistant,
-                                content: response_text,
-                                sources: display_sources,
-                                timestamp: chrono::Local::now().format("%H:%M").to_string(),
-                            };
-                            self.chat_messages.push(assistant_msg);
-                            return; // Sortir de la fonction ici
-                        }
+                        } else if self.last_context_docs.is_empty() {
+                            // 🚀 PREMIÈRE QUESTION - pas de contexte précédent
+                            println!("🚀 Première question - création du contexte initial");
 
-                        // Analyser le type de requête
-                        let query_type = Self::analyze_query(
-                            &self.assist_me_query,
-                            &self.last_sources,
-                            !self.last_context_docs.is_empty()
-                        );
+                            let new_docs = Self::load_full_documents(&sources, 3, 1800);
+                            self.last_context_docs = new_docs.clone();
+                            self.last_sources = sources.clone();
 
-                        println!("🧠 Type de requête détecté: {:?}", query_type);
+                            (new_docs, sources.clone())
 
-                        // Choisir les sources selon le type de requête
-                        let (context_docs, display_sources) = match query_type {
-                            QueryType::FileSearch(ref file_pattern) => {
-                                // Chercher le fichier spécifique dans les sources précédentes
-                                let file_sources = self.search_file_by_name(file_pattern);
-                                if !file_sources.is_empty() {
-                                    let docs = Self::load_full_documents(&file_sources, 1, 2000);
-                                    (docs, file_sources)
-                                } else {
-                                    // Fichier non trouvé - utiliser les nouvelles sources
-                                    let new_docs = Self::load_full_documents(&sources, 3, 1800);
-                                    self.last_context_docs = new_docs.clone();
-                                    self.last_sources = sources.clone();
-                                    (new_docs, sources.clone())
-                                }
-                            },
-                            QueryType::ExplicitFollowup => {
-                                // Question de suivi explicite - réutiliser le contexte précédent
-                                println!("🔄 Suivi explicite - réutilisation du contexte précédent");
-                                (self.last_context_docs.clone(), self.last_sources.clone())
-                            },
-                            QueryType::NewSearch => {
-                                // Analyser l'overlap pour décider automatiquement
-                                let context_decision = Self::analyze_context_overlap(&sources, &self.last_sources);
+                        } else {
+                            // 🔄 CONTINUATION - fusionner nouveau + ancien contexte
+                            println!("🔄 Continuation - fusion des contextes");
 
-                                match context_decision {
-                                    ContextDecision::ContinueContext => {
-                                        // Les résultats sont similaires → enrichir avec contexte précédent
-                                        println!("🔄 Continuation - enrichissement avec contexte précédent");
+                            // Charger les nouveaux documents pertinents
+                            let new_docs = Self::load_full_documents(&sources, 2, 1200);
 
-                                        // Combiner nouveaux et anciens documents pour plus de contexte
-                                        let new_docs = Self::load_full_documents(&sources, 2, 1200);
-                                        let mut combined_docs = new_docs.clone();
-
-                                        // Ajouter les docs précédents non présents
-                                        for old_doc in &self.last_context_docs {
-                                            if !combined_docs.iter().any(|(name, _, _)| name == &old_doc.0) {
-                                                combined_docs.push(old_doc.clone());
-                                            }
-                                        }
-                                        // Limiter à 3 docs max
-                                        combined_docs.truncate(3);
-
-                                        // Mettre à jour les sources (garder les nouvelles)
-                                        self.last_context_docs = combined_docs.clone();
-                                        self.last_sources = sources.clone();
-                                        (combined_docs, sources.clone())
-                                    },
-                                    ContextDecision::NewContext => {
-                                        // Nouveaux résultats différents → nouvelle conversation
-                                        println!("🆕 Nouvelle conversation - nouveau contexte");
-                                        let new_docs = Self::load_full_documents(&sources, 3, 1800);
-                                        self.last_context_docs = new_docs.clone();
-                                        self.last_sources = sources.clone();
-                                        (new_docs, sources.clone())
-                                    }
+                            // Fusionner: nouveaux docs + anciens docs non présents
+                            let mut combined_docs = new_docs.clone();
+                            for old_doc in &self.last_context_docs {
+                                // Ajouter les anciens docs qui ne sont pas dans les nouveaux
+                                if !combined_docs.iter().any(|(name, _, _)| name == &old_doc.0) {
+                                    combined_docs.push(old_doc.clone());
                                 }
                             }
+
+                            // Garder les 4 meilleurs docs (plus de contexte pour questions de suivi)
+                            combined_docs.truncate(4);
+
+                            // Combiner les sources pour l'affichage
+                            let mut combined_sources = sources.clone();
+                            for old_source in &self.last_sources {
+                                if !combined_sources.iter().any(|s| s.file_path == old_source.file_path) {
+                                    combined_sources.push(old_source.clone());
+                                }
+                            }
+                            combined_sources.truncate(5);
+
+                            println!("📚 Contexte fusionné: {} docs ({} nouveaux + anciens)", combined_docs.len(), new_docs.len());
+
+                            // Mettre à jour le contexte
+                            self.last_context_docs = combined_docs.clone();
+                            self.last_sources = combined_sources.clone();
+
+                            self.assist_me_error = Some(format!("🔄 {} docs en contexte", combined_docs.len()));
+                            (combined_docs, combined_sources)
                         };
 
                         let response_text = if let Some(ref groq) = self.groq_client {
@@ -2114,6 +2120,110 @@ impl XFinderApp {
         }
     }
 
+    /// Traite les résultats d'enrichissement Groq et relance la recherche
+    fn process_enrichment_results(&mut self) {
+        if let Some(ref rx) = self.enrichment_rx {
+            if let Ok(keywords) = rx.try_recv() {
+                println!("🤖 Enrichment received: {:?}", keywords);
+                self.enrichment_rx = None;
+                self.assist_me_enriching = false;
+
+                if keywords.is_empty() {
+                    // Pas de keywords → fallback
+                    println!("⚠️ No keywords from Groq, falling back");
+                    self.assist_me_loading = false;
+                    self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
+
+                    if self.assist_me_view_mode == AssistMeViewMode::Chat {
+                        let assistant_msg = ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: "Je n'ai pas trouvé de documents pertinents pour votre question.".to_string(),
+                            sources: Vec::new(),
+                            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                        };
+                        self.chat_messages.push(assistant_msg);
+                    }
+                    self.assist_me_retry_count = 0;
+                    return;
+                }
+
+                // Relancer la recherche avec les keywords enrichis
+                println!("🔄 Re-searching with enriched keywords: {:?}", keywords);
+                self.assist_me_error = Some(format!("🔄 Recherche: {}...", keywords.join(", ")));
+
+                // Créer une nouvelle query combinant les keywords
+                let enriched_query = keywords.join(" ");
+
+                // Lancer une nouvelle recherche sémantique avec les keywords
+                if let Some(ref vector_engine) = self.vector_engine {
+                    let vector_engine = vector_engine.clone();
+                    let database = self.database.clone();
+                    let top_k = self.model_top_k;
+                    let ef_search = self.model_ef_search;
+                    let min_score = self.model_min_score;
+                    let fuzzy_enabled = self.assist_me_fuzzy_enabled;
+
+                    let (tx, rx) = unbounded::<Vec<AssistMeSource>>();
+                    self.search_results_rx = Some(rx);
+
+                    std::thread::spawn(move || {
+                        println!("🔍 Enriched search for: '{}' (top_k={})", enriched_query, top_k);
+
+                        match vector_engine.lock().unwrap().search(&enriched_query, top_k, ef_search, min_score, fuzzy_enabled) {
+                            Ok(results) => {
+                                println!("✅ Enriched search found {} results", results.len());
+
+                                let mut sources = Vec::new();
+                                for result in results {
+                                    let (file_path, filename) = match database.as_ref().and_then(|db| {
+                                        db.with_conn(|conn| crate::database::queries::get_path_by_file_id(conn, result.file_id)).ok().flatten()
+                                    }) {
+                                        Some(path) => {
+                                            let filename = std::path::Path::new(&path)
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("Unknown")
+                                                .to_string();
+                                            (path, filename)
+                                        }
+                                        None => (format!("file_{}.txt", result.file_id), format!("Document_{}", result.file_id))
+                                    };
+
+                                    let excerpt = match database.as_ref().and_then(|db| {
+                                        db.with_conn(|conn| crate::database::queries::get_chunk_by_id(conn, result.chunk_id)).ok().flatten()
+                                    }) {
+                                        Some(chunk) => {
+                                            let text = &chunk.text;
+                                            if text.chars().count() > 200 {
+                                                format!("{}...", text.chars().take(200).collect::<String>())
+                                            } else {
+                                                text.clone()
+                                            }
+                                        }
+                                        None => result.text.clone()
+                                    };
+
+                                    sources.push(AssistMeSource {
+                                        file_path,
+                                        filename,
+                                        excerpt,
+                                        score: result.score,
+                                        chunk_index: (result.chunk_id % 1_000_000) as usize,
+                                    });
+                                }
+
+                                let _ = tx.send(sources);
+                            }
+                            Err(e) => {
+                                eprintln!("❌ Enriched search error: {}", e);
+                                let _ = tx.send(Vec::new());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for XFinderApp {
@@ -2156,6 +2266,9 @@ impl eframe::App for XFinderApp {
 
         // Traiter les résultats de recherche sémantique
         self.process_search_results();
+
+        // Traiter les résultats d'enrichissement Groq
+        self.process_enrichment_results();
 
         render_top_panel(ctx, self);
         render_side_panel(ctx, self);

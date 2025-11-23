@@ -18,6 +18,40 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
 
 fn render_chat_mode(ctx: &egui::Context, app: &mut XFinderApp) {
     egui::CentralPanel::default().show(ctx, |ui| {
+        // Header avec bouton "Nouvelle Conversation"
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+
+            // Bouton "Nouvelle Conversation" - toujours visible sauf si messages vides
+            if !app.chat_messages.is_empty() {
+                if ui.button("🔄 Nouvelle Conversation").clicked() {
+                    // Clear tout le contexte
+                    app.chat_messages.clear();
+                    app.chat_input.clear();
+                    app.assist_me_force_new_conversation = true;
+                    app.assist_me_results.clear();
+                    app.assist_me_error = None;
+                    // NOTE: last_context_docs et last_sources seront clear au prochain appel
+                    // quand assist_me_force_new_conversation = true
+                }
+
+                ui.separator();
+
+                // Indicateur de contexte actif
+                if !app.last_context_docs.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("📚 {} doc(s) en contexte", app.last_context_docs.len()))
+                            .small()
+                            .color(egui::Color32::from_rgb(100, 180, 255))
+                    );
+                }
+            }
+        });
+
+        if !app.chat_messages.is_empty() {
+            ui.separator();
+        }
+
         // Zone des messages (scrollable)
         let available_height = ui.available_height() - 80.0; // Réserver espace pour l'input
 
