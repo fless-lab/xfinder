@@ -1047,16 +1047,20 @@ impl XFinderApp {
                             }
                         };
 
-                        // 4. BOOST: Si le fichier a été trouvé par Tantivy → boost le score
+                        // 4. FUSION SCORES: Sémantique (70%) + Tantivy (30%)
+                        // Si Tantivy trouve le fichier → bonus significatif car c'est souvent ce que l'user cherche
                         let file_path_lower = file_path.to_lowercase();
-                        let tantivy_boost = if tantivy_files.contains(&file_path_lower) {
-                            println!("⬆️ Boosting {} (found by Tantivy)", filename);
-                            0.15 // +15% de score pour les fichiers trouvés par Tantivy
-                        } else {
-                            0.0
-                        };
+                        let tantivy_match = tantivy_files.contains(&file_path_lower);
 
-                        let final_score = (result.score + tantivy_boost).min(1.0);
+                        // Score fusionné: sémantique × 0.7 + tantivy × 0.3
+                        // Tantivy = 1.0 si match, 0.0 sinon
+                        let tantivy_score = if tantivy_match { 1.0 } else { 0.0 };
+                        let final_score = (result.score * 0.7 + tantivy_score * 0.3).min(1.0);
+
+                        if tantivy_match {
+                            println!("⬆️ Hybrid boost {} : semantic {:.0}% + tantivy 100% → {:.0}%",
+                                filename, result.score * 100.0, final_score * 100.0);
+                        }
 
                         sources.push(AssistMeSource {
                             file_path,
@@ -1113,13 +1117,16 @@ impl XFinderApp {
                                                     first_chunk.text.clone()
                                                 };
 
-                                                // Score plus élevé car c'est un match de nom de fichier!
-                                                println!("➕ Adding Tantivy keyword-match file: {} (score: 0.50)", filename);
+                                                // Score ÉLEVÉ car match de nom de fichier = très pertinent!
+                                                // Formule: semantic (0%) × 0.7 + tantivy (100%) × 0.3 = 0.30
+                                                // MAIS on boost à 0.65 car l'user cherche probablement ce fichier par son nom
+                                                let tantivy_only_score = 0.65;
+                                                println!("➕ Adding Tantivy-only file: {} (score: {:.0}%)", filename, tantivy_only_score * 100.0);
                                                 sources.push(AssistMeSource {
                                                     file_path: tantivy_path.clone(),
                                                     filename,
                                                     excerpt,
-                                                    score: 0.50, // Score plus élevé pour keyword match
+                                                    score: tantivy_only_score,
                                                     chunk_index: 0,
                                                 });
                                             }

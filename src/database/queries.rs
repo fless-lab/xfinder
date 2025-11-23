@@ -521,12 +521,32 @@ pub fn get_chunk_by_id(conn: &Connection, chunk_id: i64) -> Result<Option<Semant
 
 /// Récupère le file_id d'un fichier par son chemin
 pub fn get_file_id_by_path(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    // Normaliser le path: lowercase + remplacer \ par /
+    let normalized = path.to_lowercase().replace('\\', "/");
+
+    // 1. Essayer avec REPLACE pour normaliser les paths dans la DB aussi
     let mut stmt = conn.prepare_cached(
-        "SELECT id FROM files WHERE LOWER(path) = LOWER(?1)"
+        "SELECT id FROM files WHERE LOWER(REPLACE(path, '\\', '/')) = ?1"
     )?;
 
-    let mut rows = stmt.query(params![path])?;
+    let mut rows = stmt.query(params![normalized])?;
     if let Some(row) = rows.next()? {
+        return Ok(Some(row.get(0)?));
+    }
+
+    // 2. Fallback: chercher par nom de fichier (plus robuste)
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_lowercase();
+
+    let mut stmt2 = conn.prepare_cached(
+        "SELECT id FROM files WHERE LOWER(filename) = ?1 LIMIT 1"
+    )?;
+
+    let mut rows2 = stmt2.query(params![filename])?;
+    if let Some(row) = rows2.next()? {
         Ok(Some(row.get(0)?))
     } else {
         Ok(None)
