@@ -18,6 +18,7 @@ pub fn render_assist_me_ui(ctx: &egui::Context, app: &mut XFinderApp) {
 
 fn render_chat_mode(ctx: &egui::Context, app: &mut XFinderApp) {
     // Gérer le fichier à analyser depuis Recherche Classique
+    // On a le chemin COMPLET → pas besoin de rechercher, on charge directement le contenu !
     if let Some(file_path) = app.file_to_analyze.take() {
         let filename = std::path::Path::new(&file_path)
             .file_name()
@@ -34,9 +35,70 @@ fn render_chat_mode(ctx: &egui::Context, app: &mut XFinderApp) {
         };
         app.chat_messages.push(user_msg);
 
-        // Définir la requête et lancer la recherche
-        app.assist_me_query = filename.clone();
-        app.perform_vector_search();
+        // ANALYSE DIRECTE: On a le chemin complet, pas besoin de chercher !
+        // Charger le contenu du fichier directement
+        let content = match crate::extractors::extract_text_from_file(&file_path) {
+            Ok(text) => {
+                // Limiter à ~2000 mots pour Groq
+                let word_count = text.split_whitespace().count();
+                if word_count > 2000 {
+                    let truncated: String = text
+                        .split_whitespace()
+                        .take(2000)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{}\n[... document tronqué à 2000 mots ...]", truncated)
+                } else {
+                    text
+                }
+            }
+            Err(e) => {
+                format!("Erreur lecture fichier: {}", e)
+            }
+        };
+
+        // Créer la source unique (le fichier analysé)
+        let source = crate::app::AssistMeSource {
+            file_path: file_path.clone(),
+            filename: filename.clone(),
+            excerpt: if content.len() > 200 {
+                format!("{}...", content.chars().take(200).collect::<String>())
+            } else {
+                content.clone()
+            },
+            score: 1.0, // 100% - c'est LE fichier demandé
+            chunk_index: 0,
+        };
+
+        // Mettre à jour le contexte avec ce fichier uniquement
+        app.last_context_docs = vec![(filename.clone(), content.clone(), 1.0)];
+        app.last_sources = vec![source.clone()];
+        app.assist_me_results = vec![source.clone()];
+
+        // Générer la réponse avec Groq
+        let response_text = if let Some(ref groq) = app.groq_client {
+            let context_docs = vec![(filename.clone(), content, 1.0_f32)];
+            match groq.generate_rag_response_with_history(
+                &format!("Analyse et résume ce fichier: {}", filename),
+                &context_docs,
+                &[], // Pas d'historique pour première question
+            ) {
+                Ok(response) => response,
+                Err(e) => format!("⚠️ Erreur Groq: {}", e),
+            }
+        } else {
+            "⚠️ Client Groq non configuré. Configurez votre clé API dans config/groq.toml".to_string()
+        };
+
+        // Ajouter la réponse de l'assistant
+        let assistant_msg = ChatMessage {
+            role: ChatRole::Assistant,
+            content: response_text,
+            sources: vec![source],
+            timestamp: chrono::Local::now().format("%H:%M").to_string(),
+        };
+        app.chat_messages.push(assistant_msg);
+        app.assist_me_error = Some(format!("✅ Fichier analysé: {}", filename));
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
