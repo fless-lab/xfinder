@@ -47,6 +47,12 @@ temp/
 /.venv
 nul
 
+# Secrets / API keys (ne jamais commit!)
+config/groq.toml
+**/groq_config.toml
+**/*_secret*
+**/*_api_key*
+
 # Windows helper scripts
 run.bat
 

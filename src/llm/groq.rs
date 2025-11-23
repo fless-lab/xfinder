@@ -23,19 +23,56 @@ struct GroqConfigFile {
 }
 
 impl GroqConfig {
-    /// Charge la config depuis config/groq.toml
+    /// Charge la config depuis models/groq_config.toml (à côté de l'exécutable)
+    /// Cela permet à l'utilisateur de configurer sa propre clé API sans modifier le code
     pub fn load() -> Result<Self> {
-        let config_path = Path::new("config/groq.toml");
+        // Chercher dans le dossier models/ à côté de l'exécutable
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        if !config_path.exists() {
-            anyhow::bail!("Fichier config/groq.toml non trouvé. Créez-le avec votre clé API Groq.");
-        }
+        let config_path = exe_dir.join("models").join("groq_config.toml");
 
-        let content = std::fs::read_to_string(config_path)
-            .context("Erreur lecture config/groq.toml")?;
+        // Fallback: chercher dans le répertoire courant (pour le développement)
+        let config_path = if config_path.exists() {
+            config_path
+        } else {
+            let fallback = Path::new("models/groq_config.toml");
+            if fallback.exists() {
+                fallback.to_path_buf()
+            } else {
+                anyhow::bail!(
+                    "Fichier groq_config.toml non trouvé.\n\
+                    Créez models/groq_config.toml avec votre clé API Groq.\n\
+                    Exemple:\n\
+                    [groq]\n\
+                    api_key = \"gsk_votre_cle_ici\"\n\
+                    model = \"llama-3.1-8b-instant\""
+                );
+            }
+        };
+
+        println!("📄 Loading Groq config from: {}", config_path.display());
+
+        let content = std::fs::read_to_string(&config_path)
+            .context(format!("Erreur lecture {}", config_path.display()))?;
 
         let config_file: GroqConfigFile = toml::from_str(&content)
-            .context("Erreur parsing config/groq.toml")?;
+            .context(format!("Erreur parsing {}", config_path.display()))?;
+
+        // Vérifier que la clé API n'est pas vide ou placeholder
+        if config_file.groq.api_key.is_empty()
+            || config_file.groq.api_key.starts_with("gsk_VOTRE_CLE")
+            || config_file.groq.api_key == "gsk_************"
+        {
+            anyhow::bail!(
+                "Clé API Groq non configurée!\n\
+                Éditez {} et ajoutez votre clé API.\n\
+                Obtenez une clé gratuite sur: https://console.groq.com/keys",
+                config_path.display()
+            );
+        }
 
         Ok(config_file.groq)
     }
