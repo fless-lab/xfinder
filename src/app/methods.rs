@@ -1554,7 +1554,12 @@ impl XFinderApp {
                     }
 
                     // ÉTAPE 2: Après enrichissement ou si pas de Groq → fallback
-                    if self.assist_me_view_mode == AssistMeViewMode::Chat && !self.last_context_docs.is_empty() {
+                    // IMPORTANT: Si "Nouvelle Conversation" a été cliqué, on ne réutilise PAS le contexte précédent
+                    let can_reuse_context = self.assist_me_view_mode == AssistMeViewMode::Chat
+                        && !self.last_context_docs.is_empty()
+                        && !self.assist_me_force_new_conversation;  // ← Ne pas réutiliser si nouvelle conv demandée
+
+                    if can_reuse_context {
                         println!("🔄 Aucun résultat après enrichissement - réutilisation contexte précédent");
                         self.assist_me_error = Some("ℹ️ Utilisation du contexte précédent".to_string());
 
@@ -1588,6 +1593,14 @@ impl XFinderApp {
                         };
                         self.chat_messages.push(assistant_msg);
                     } else {
+                        // Si "Nouvelle Conversation" a été demandée, clear le contexte
+                        if self.assist_me_force_new_conversation {
+                            println!("🆕 Nouvelle conversation - contexte réinitialisé (0 résultats)");
+                            self.last_context_docs.clear();
+                            self.last_sources.clear();
+                            self.assist_me_force_new_conversation = false;
+                        }
+
                         self.assist_me_error = Some("❌ Aucun résultat trouvé".to_string());
 
                         if self.assist_me_view_mode == AssistMeViewMode::Chat {
